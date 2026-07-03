@@ -1,0 +1,643 @@
+import base64
+import json
+import os
+import threading
+import time
+from abc import ABC, abstractmethod
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+from PIL import Image
+from tokenizers import Tokenizer
+
+import mera
+from mera_models.utils import flags_to_dict, get_target, get_device_target, set_seeds
+
+HEALTH_PORT = int(os.environ.get("HEALTH_PORT", "8084"))
+MODEL_PATH = os.environ.get("MODEL_PATH", "/app/models/model.onnx")
+DINO_MODEL_PATH = os.environ.get("DINO_MODEL_PATH", "/app/models/dino.onnx")
+DINO_TARGET = os.environ.get("DINO_TARGET", "ip")
+DINO_DEVICE = os.environ.get("DINO_DEVICE", "sakura2")
+
+VISION_MODEL_PATH = os.environ.get("VISION_MODEL_PATH", "/app/models/internvl/vision_model")
+EMBED_MODEL_PATH = os.environ.get("EMBED_MODEL_PATH", "/app/models/internvl/embed_tokens")
+MLP_MODEL_PATH = os.environ.get("MLP_MODEL_PATH", "/app/models/internvl/mlp1")
+LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", "/app/models/internvl/language_model")
+INTERNVL_TARGET = os.environ.get("INTERNVL_TARGET", "ip")
+INTERNVL_DEVICE = os.environ.get("INTERNVL_DEVICE", "sakura2")
+
+VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", "/app/models/videomae")
+VIDEOMAE_TARGET = os.environ.get("VIDEOMAE_TARGET", "ip")
+VIDEOMAE_DEVICE = os.environ.get("VIDEOMAE_DEVICE", "sakura2")
+VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", "/app/models/videomae/classes.txt")
+
+_state_lock = threading.Lock()
+_state = {"status": "starting", "last_update": None, "detail": {}}
+
+
+def set_status(status: str, **detail):
+    with _state_lock:
+        _state["status"] = status
+        _state["last_update"] = time.time()
+        _state["detail"] = detail
+
+
+class InferenceBackend(ABC):
+    """Common interface every /infer* route dispatches through."""
+
+    @property
+    @abstractmethod
+    def is_loaded(self) -> bool:
+        ...
+
+    @abstractmethod
+    def infer(self, image_bgr: np.ndarray) -> dict:
+        ...
+
+    def infer_clip(self, frames_bgr: list, **kwargs) -> dict:
+        """Handle a multi-frame clip (POST body has "frames_b64" instead of
+        "image_b64"). Default strategy: single-frame models just run on the
+        most recent frame. Engines that need the whole clip (e.g. VideoMAE)
+        or a different per-frame strategy (e.g. Dino) override this.
+        """
+        if not frames_bgr:
+            raise ValueError("empty clip")
+        return self.infer(frames_bgr[-1], **kwargs)
+
+
+
+
+class DinoEngine(InferenceBackend):
+    """DINO-style patch-similarity model, served either via a compiled MERA
+    deployment (model_path is a directory) or a plain ONNX Runtime session
+    (model_path is a file). Falls back to a placeholder if nothing is mounted.
+    """
+
+    DEFAULT_INPUT_SIZE = (686, 518)  # (width, height)
+
+    def __init__(self, model_path: str, target_str: str = "ip", device_str: str = "sakura2"):
+        self.target_str = target_str
+        self.device_str = device_str
+        self.predictor = None
+
+        resolved = Path(model_path)
+        if resolved.exists():
+            self.predictor = self._load_model(resolved, target_str, device_str)
+            print(f"[npu_handler] loaded dino model from {resolved.resolve()}")
+        else:
+            print(f"[npu_handler] no dino model at {resolved}, running in placeholder mode")
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.predictor is not None
+
+    def _load_model(self, model_path: Path,target_str: str = "ip", device_str: str = "sakura2"):
+        model_path = model_path.resolve()
+        if model_path.is_dir():
+            print(f"[npu_handler] running dino inference on MERA {target_str}...")
+            deployment = mera.load_mera_deployment(model_path, target=get_target(target_str))
+            return deployment.get_runner(device_target=get_device_target(device_str))
+
+        print("[npu_handler] running dino inference on ONNX runtime...")
+        return ort.InferenceSession(str(model_path))
+
+    @staticmethod
+    def _preprocess_image(image_bgr: np.ndarray, size) -> np.ndarray:
+        img = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        img = img / 255.0
+        img = cv2.resize(img, size, interpolation=cv2.INTER_CUBIC)
+        mean = np.array([0.485, 0.456, 0.406])
+        std = np.array([0.229, 0.224, 0.225])
+
+        img = (img - mean) / std
+        img = img.transpose(2, 0, 1)[None]
+
+        return img.astype(np.float32)
+
+    @staticmethod # over lay the similarity map on the original image and draw the query point 
+    def _postprocess_output(outputs: np.ndarray, image_bgr: np.ndarray, point) -> np.ndarray:
+        patch_tokens = outputs[0, 5:, :]
+        num_patches = int(patch_tokens.shape[0] ** 0.5)
+
+        orig_h, orig_w = image_bgr.shape[:2]
+        px, py = point
+
+        # Map point from original image coords to patch grid
+        patch_x = int(np.clip(px * num_patches / orig_w, 0, num_patches - 1))
+        patch_y = int(np.clip(py * num_patches / orig_h, 0, num_patches - 1))
+        patch_idx = patch_y * num_patches + patch_x
+
+        # Cosine similarity between the query patch and all patch tokens
+        query = patch_tokens[patch_idx]
+        query_norm = query / (np.linalg.norm(query) + 1e-8)
+        tokens_norm = patch_tokens / (np.linalg.norm(patch_tokens, axis=1, keepdims=True) + 1e-8)
+        similarity = tokens_norm @ query_norm  # (num_patches^2,)
+
+        # Reshape, normalize, resize back to original image size
+        sim_map = similarity.reshape(num_patches, num_patches)
+        sim_map = (sim_map - sim_map.min()) / (sim_map.max() - sim_map.min() + 1e-8)
+        sim_map_resized = cv2.resize(sim_map, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+
+        # Colormap + blend with original image
+        sim_colored = cv2.applyColorMap((sim_map_resized * 255).astype(np.uint8), cv2.COLORMAP_JET)
+        overlay = cv2.addWeighted(image_bgr, 0.5, sim_colored, 0.5, 0)
+
+        # Draw query point
+        cv2.circle(overlay, (px, py), 8, (0, 255, 0), -1)
+        cv2.circle(overlay, (px, py), 10, (255, 255, 255), 2)
+
+        return overlay
+
+    def infer(self, image_bgr: np.ndarray, point=None, model_flags=None) -> dict:
+        if self.predictor is None:
+            mean_bgr = image_bgr.mean(axis=(0, 1)).tolist()
+            h, w = image_bgr.shape[:2]
+            return {
+                "mode": "placeholder",
+                "outputs": {"mean_bgr": mean_bgr, "width": w, "height": h},
+            }
+
+        flags = flags_to_dict(model_flags) if model_flags else {}
+        width = int(flags.get("input_width", self.DEFAULT_INPUT_SIZE[0]))
+        height = int(flags.get("input_height", self.DEFAULT_INPUT_SIZE[1]))
+        pixel_values = self._preprocess_image(image_bgr, (width, height))
+
+        if isinstance(self.predictor, ort.InferenceSession):
+            outputs = self.predictor.run(None, {"pixel_values": pixel_values})[0]
+        else:
+            outputs = self.predictor.set_input(pixel_values).run().get_outputs()[0]
+
+        h, w = image_bgr.shape[:2]
+        query_point = point or (w // 2, h // 2)
+        overlay = self._postprocess_output(outputs, image_bgr, query_point)
+        ok, buf = cv2.imencode(".jpg", overlay)
+        overlay_b64 = base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
+
+        return {
+            "mode": "dino",
+            "outputs": outputs.tolist(),
+            "overlay_b64": overlay_b64,
+        }
+
+    def infer_clip(self, frames_bgr: list, point=None, model_flags=None) -> dict:
+        if not frames_bgr:
+            raise ValueError("empty clip")
+        return {
+            "mode": "dino_clip",
+            "frames": [self.infer(frame, point=point, model_flags=model_flags) for frame in frames_bgr],
+        }
+
+
+class InternVLEngine(InferenceBackend):
+    """InternVL-style vision-language model: a vision encoder + MLP
+    projector feed image embeddings into a causal language model for
+    VQA-style generation. Each of the four sub-models is served via MERA
+    or ONNX Runtime depending on model_path; falls back to a placeholder
+    if any model or the tokenizer is missing.
+    """
+
+    IMAGE_SIZE = 448
+    STOP_TOKEN_ID = 151645  # from tokenizer_config.json
+
+    def __init__(
+        self,
+        vision_model_path,
+        embed_model_path,
+        mlp_model_path,
+        language_model_path,
+        target="ip",
+        device="sakura2",
+        device_ids=None,
+    ):
+        set_seeds(22)  # make deterministic
+        self.target = target
+        self.device = device
+        self.device_ids = device_ids
+        self.predictors = None
+        self.tokenizer = None
+
+        paths = [vision_model_path, embed_model_path, mlp_model_path, language_model_path]
+        if not all(Path(p).exists() for p in paths):
+            print("[npu_handler] internvl models not fully present, running in placeholder mode")
+            return
+
+        self.predictors = {
+            "vision_model": self._load_model(vision_model_path, target=target, device=device, device_ids=device_ids),
+            "embed_tokens": self._load_model(embed_model_path, target=target, device=device, device_ids=device_ids),
+            "mlp1": self._load_model(mlp_model_path, target=target, device=device, device_ids=device_ids),
+            "language_model": self._load_model(
+                language_model_path, is_language_model=True, target=target, device=device, device_ids=device_ids
+            ),
+        }
+
+        if Path(language_model_path).resolve().is_dir():
+            config_path = language_model_path
+        else:
+            config_path, _ = os.path.split(language_model_path)
+        self.tokenizer = Tokenizer.from_file(f"{config_path}/tokenizer.json")
+        print("[npu_handler] loaded internvl models + tokenizer")
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.predictors is not None and self.tokenizer is not None
+
+    @staticmethod
+    def _load_model(model_path, is_language_model=False, target="ip", device="sakura2", device_ids=None):
+        model_path = Path(model_path).resolve()
+        check_language_model_path = model_path / "model.onnx"
+        if check_language_model_path.is_file():
+            model_path = check_language_model_path
+
+        print(f"[npu_handler] model_path is {model_path}")
+        if model_path.is_dir():
+            print(f"[npu_handler] running inference on MERA {target}")
+            if is_language_model:
+                print("[npu_handler] loading language model with mera-models")
+                from mera_models.hf.meraruntime import MERAModelForCausalLM as mf
+
+                return mf.from_pretrained(
+                    model_id=model_path,
+                    target=target,
+                    device_target=device,
+                    device_ids=device_ids,
+                )
+
+            print("[npu_handler] loading non-language model")
+            ip1 = mera.load_mera_deployment(model_path, target=get_target(target))
+            return ip1.get_runner(device_target=get_device_target(device), device_ids=device_ids)
+
+        print("[npu_handler] loading model on ONNX runtime")
+        return ort.InferenceSession(str(model_path))
+
+    @staticmethod
+    def _preprocess_image(img: "Image.Image") -> np.ndarray:
+        img = img.resize((InternVLEngine.IMAGE_SIZE, InternVLEngine.IMAGE_SIZE), Image.BILINEAR)
+        arr = np.array(img).astype(np.float32) * (1.0 / 255.0)
+        arr = (arr - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array(
+            [0.229, 0.224, 0.225], dtype=np.float32
+        )
+        arr = arr.transpose(2, 0, 1)
+        return np.expand_dims(arr, axis=0)
+
+    @staticmethod
+    def _pixel_shuffle(x: np.ndarray, scale_factor: float = 0.5) -> np.ndarray:
+        n, w, h, c = x.shape
+        x = x.reshape(n, w, int(h * scale_factor), int(c / scale_factor))
+        x = x.transpose(0, 2, 1, 3)
+        x = x.reshape(
+            n,
+            int(h * scale_factor),
+            int(w * scale_factor),
+            int(c / (scale_factor * scale_factor)),
+        )
+        return x.transpose(0, 2, 1, 3)
+
+    def _extract_features(self, pixel_values: np.ndarray) -> np.ndarray:
+        vision_model = self.predictors["vision_model"]
+        mlp = self.predictors["mlp1"]
+
+        if vision_model.__class__.__name__ == "InferenceSession":
+            vit_embeds = vision_model.run(None, {"pixel_values": pixel_values})[0]
+        else:
+            vit_embeds = vision_model.set_input({"pixel_values": pixel_values}).run().get_outputs()[0]
+
+        vit_embeds = vit_embeds[:, 1:, :]
+        h = w = int(vit_embeds.shape[1] ** 0.5)
+        vit_embeds = vit_embeds.reshape(vit_embeds.shape[0], h, w, -1)
+        vit_embeds = self._pixel_shuffle(vit_embeds)
+        vit_embeds = vit_embeds.reshape(vit_embeds.shape[0], -1, vit_embeds.shape[-1])
+
+        if mlp.__class__.__name__ == "InferenceSession":
+            vit_embeds = mlp.run(None, {"hidden_states": vit_embeds})[0]
+        else:
+            vit_embeds = mlp.set_input({"hidden_states": vit_embeds}).run().get_outputs()[0]
+
+        return vit_embeds
+
+    @staticmethod
+    def _padding(inputs: dict, max_length: int = 448) -> dict:
+        for k, v in inputs.items():
+            if v.shape[1] < max_length:
+                pad_len = max_length - v.shape[1]
+                if v.ndim == 2:
+                    inputs[k] = np.pad(v, ((0, 0), (0, pad_len)), mode="constant", constant_values=0)
+                elif v.ndim == 3:
+                    inputs[k] = np.pad(v, ((0, 0), (0, pad_len), (0, 0)), mode="constant", constant_values=0)
+            else:
+                inputs[k] = v[:, -max_length:]
+        return inputs
+
+    @staticmethod
+    def _apply_template(input_txt: str) -> str:
+        template = (
+            "<|im_start|>system\n你是书生·万象,英文名是InternVL,是由上海人工智能实验室,"
+            "清华大学及多家合作单位联合开发的多模态大语言模型.<|im_end|>\n"
+            f"<|im_start|>user\n<image>\n{input_txt}<|im_end|>\n<|im_start|>assistant\n"
+        )
+        # int((image_size // patch_size) ** 2 * (config.downsample_ratio ** 2))
+        num_image_token = int((448 // 14) ** 2 * (0.5 ** 2))
+        image_tokens = "<img>" + "<IMG_CONTEXT>" * num_image_token + "</img>"
+        return template.replace("<image>", image_tokens, 1)
+
+    @staticmethod
+    def _post_process_logits(logits: np.ndarray, temperature: float = 1.0) -> int:
+        logits = logits / temperature
+        exp_logits = np.exp(logits - np.max(logits, axis=-1, keepdims=True))[0]
+        probs = exp_logits / np.sum(exp_logits, axis=-1, keepdims=True)
+        probs = probs.astype(np.float64)
+        probs /= probs.sum()
+        return int(np.random.multinomial(1, probs).argmax())
+
+    def _extract_embedding(self, embed_input: dict, predictor, id_length: int) -> np.ndarray:
+        if predictor.__class__.__name__ == "InferenceSession":
+            return predictor.run(None, embed_input)[0]
+
+        predictor.set_input(self._padding(embed_input))
+        output = predictor.run().get_output().copy()
+        return output[:, :id_length, :]
+
+    def infer(self, image_bgr: np.ndarray, text: str = "Describe the image.", model_flags=None) -> dict:
+        if not self.is_loaded:
+            mean_bgr = image_bgr.mean(axis=(0, 1)).tolist()
+            h, w = image_bgr.shape[:2]
+            return {
+                "mode": "placeholder",
+                "outputs": {"mean_bgr": mean_bgr, "width": w, "height": h},
+            }
+
+        flags = flags_to_dict(model_flags) if model_flags else {}
+        max_tokens = int(flags.get("max_tokens", 200))
+
+        embed_tokens = self.predictors["embed_tokens"]
+        language_model = self.predictors["language_model"]
+
+        img = Image.fromarray(cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB))
+
+        template_str = self._apply_template(text)
+        input_encoded = self.tokenizer.encode(template_str)
+        input_ids = np.array([input_encoded.ids], dtype=np.int64)
+        id_length = input_ids.shape[1]
+        position_ids = np.expand_dims(np.arange(id_length), axis=0)
+
+        pixel_values = self._preprocess_image(img)
+        vit_embeds = self._extract_features(pixel_values)
+
+        inputs_embeds = self._extract_embedding({"input_ids": input_ids}, embed_tokens, id_length)
+
+        img_context_token_id = self.tokenizer.token_to_id("<IMG_CONTEXT>")
+        image_mask = np.array(
+            [[1 if id_ == img_context_token_id else 0 for id_ in input_encoded.ids]],
+            dtype=np.bool_,
+        )
+        image_indices = np.where(image_mask[0])[0]
+        inputs_embeds[:, image_indices, :] = vit_embeds[0]
+
+        temperature = 1
+        generated_tokens = []
+        for _ in range(max_tokens):
+            lm_inputs = {"inputs_embeds": inputs_embeds, "position_ids": position_ids}
+            last_position = position_ids[0, -1]
+
+            if language_model.__class__.__name__ == "InferenceSession":
+                logits = language_model.run(None, lm_inputs)[0][:, -1, :]
+            else:
+                output = language_model.forward(**lm_inputs)
+                logits = output.logits[:, -1, :].detach().numpy()
+
+            next_token = self._post_process_logits(logits, temperature)
+            generated_tokens.append(next_token)
+
+            if next_token == self.STOP_TOKEN_ID:
+                break
+
+            next_embed_input = {"input_ids": np.array([[next_token]], dtype=np.int64)}
+            if embed_tokens.__class__.__name__ == "InferenceSession":
+                next_embed_output = embed_tokens.run(None, next_embed_input)[0]
+            else:
+                next_embed_output = self._extract_embedding(
+                    self._padding(next_embed_input), embed_tokens, id_length=1
+                )
+            inputs_embeds = np.concatenate([inputs_embeds, next_embed_output], axis=1)
+
+            new_position_ids = np.full(
+                (position_ids.shape[0], 1), last_position + 1, dtype=position_ids.dtype
+            )
+            position_ids = np.concatenate([position_ids, new_position_ids], axis=1)
+
+        decoded_text = self.tokenizer.decode(generated_tokens, skip_special_tokens=True)
+
+        return {"mode": "internvl", "outputs": {"text": decoded_text, "prompt": text}}
+class VideoMAEEngine(InferenceBackend):
+    """Run a MERA-deployed VideoMAE action-recognition model on the NPU.
+
+    VideoMAE classifies a short clip, not a single frame, so real inference
+    only happens via infer_clip(). Frames are uniformly sampled down to
+    NUM_FRAMES if the caller sends a longer clip.
+    """
+
+    NUM_FRAMES = 16
+    FRAME_SIZE = 224
+    VIDEOMAE_MEAN = [0.485, 0.456, 0.406]
+    VIDEOMAE_STD = [0.229, 0.224, 0.225]
+
+    def __init__(
+        self,
+        model_path: str,
+        target: str = "ip",
+        device: str = "sakura2",
+        device_ids=None,
+        classes_path: str | None = None,
+    ):
+        self.classes = self._load_classes(classes_path)
+        self.runner = None
+
+        resolved = Path(model_path)
+        if resolved.exists():
+            deployment = mera.load_mera_deployment(resolved, target=get_target(target))
+            self.runner = deployment.get_runner(device_target=get_device_target(device), device_ids=device_ids)
+            print(f"[npu_handler] loaded videomae model from {resolved} classes={len(self.classes)}")
+        else:
+            print(f"[npu_handler] no videomae model at {resolved}, running in placeholder mode")
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.runner is not None
+
+    @staticmethod
+    def _load_classes(classes_path: str | None) -> list:
+        if not classes_path or not os.path.isfile(classes_path):
+            return []
+        with open(classes_path) as f:
+            return [line.strip() for line in f if line.strip()]
+
+    @classmethod
+    def _sample_frames(cls, frames_bgr: list) -> list:
+        if len(frames_bgr) <= cls.NUM_FRAMES:
+            return frames_bgr
+        indices = np.linspace(0, len(frames_bgr) - 1, cls.NUM_FRAMES).round().astype(int)
+        return [frames_bgr[i] for i in indices]
+
+    @classmethod
+    def _preprocess(cls, frames_bgr: list) -> np.ndarray:
+        mean = np.array(cls.VIDEOMAE_MEAN, dtype=np.float32)
+        std = np.array(cls.VIDEOMAE_STD, dtype=np.float32)
+
+        resized = []
+        for frame_bgr in frames_bgr:
+            rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            rgb = cv2.resize(rgb, (cls.FRAME_SIZE, cls.FRAME_SIZE))
+            resized.append(rgb.astype(np.float32) / 255.0)
+
+        clip = np.stack(resized)  # (T, H, W, C)
+        clip = (clip - mean) / std
+        clip = clip.transpose(0, 3, 1, 2)  # (T, C, H, W)
+        return np.expand_dims(clip, axis=0).astype(np.float32)  # (1, T, C, H, W)
+
+    def infer(self, image_bgr: np.ndarray) -> dict:
+        # VideoMAE needs a clip, not a single frame — call /infer_clip
+        # (payload {"frames_b64": [...]}) instead.
+        return {
+            "mode": "clip_required",
+            "outputs": {"frames_needed": self.NUM_FRAMES},
+        }
+
+    def infer_clip(self, frames_bgr: list) -> dict:
+        if not frames_bgr:
+            raise ValueError("empty clip")
+
+        if self.runner is None:
+            mean_bgr = frames_bgr[-1].mean(axis=(0, 1)).tolist()
+            h, w = frames_bgr[-1].shape[:2]
+            return {
+                "mode": "placeholder",
+                "outputs": {"mean_bgr": mean_bgr, "width": w, "height": h},
+            }
+
+        if len(frames_bgr) < self.NUM_FRAMES:
+            return {
+                "mode": "insufficient_frames",
+                "outputs": {"frames_received": len(frames_bgr), "frames_needed": self.NUM_FRAMES},
+            }
+
+        sampled = self._sample_frames(frames_bgr)
+        clip = self._preprocess(sampled)
+        logits = self.runner.set_input(clip).run().get_outputs()[0]  # (1, num_classes)
+
+        exp_logits = np.exp(logits - np.max(logits, axis=-1, keepdims=True))[0]
+        probs = exp_logits / np.sum(exp_logits)
+
+        k = min(5, len(probs))
+        top_indices = np.argsort(probs)[::-1][:k]
+        predictions = [
+            {
+                "label": self.classes[i] if i < len(self.classes) else str(i),
+                "score": float(probs[i]),
+            }
+            for i in top_indices
+        ]
+
+        return {"mode": "videomae", "outputs": {"predictions": predictions}}
+
+
+engines: dict[str, InferenceBackend] = {
+    "/infer/dino": DinoEngine(DINO_MODEL_PATH, target_str=DINO_TARGET, device_str=DINO_DEVICE),
+    "/infer/internvl": InternVLEngine(
+        VISION_MODEL_PATH,
+        EMBED_MODEL_PATH,
+        MLP_MODEL_PATH,
+        LANGUAGE_MODEL_PATH,
+        target=INTERNVL_TARGET,
+        device=INTERNVL_DEVICE,
+    ),
+    "/infer/videomae": VideoMAEEngine(
+        VIDEOMAE_MODEL_PATH,
+        target=VIDEOMAE_TARGET,
+        device=VIDEOMAE_DEVICE,
+        classes_path=VIDEOMAE_CLASSES_PATH,
+    ),
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/health":
+            self.send_response(404)
+            self.end_headers()
+            return
+        with _state_lock:
+            body = json.dumps(_state).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    @staticmethod
+    def _decode_image(image_b64: str) -> np.ndarray:
+        buf = base64.b64decode(image_b64)
+        arr = np.frombuffer(buf, dtype=np.uint8)
+        image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("could not decode image")
+        return image
+
+    def do_POST(self):
+        engine = engines.get(self.path)
+        if engine is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            payload = json.loads(self.rfile.read(length))
+            extra_kwargs = {"text": payload["text"]} if isinstance(engine, InternVLEngine) and "text" in payload else {}
+
+            start = time.time()
+            if "frames_b64" in payload:
+                frames = [self._decode_image(b64) for b64 in payload["frames_b64"]]
+                result = engine.infer_clip(frames, **extra_kwargs)
+            else:
+                image = self._decode_image(payload["image_b64"])
+                result = engine.infer(image, **extra_kwargs)
+            latency_ms = (time.time() - start) * 1000
+
+            response = {"status": "success", **result, "latency_ms": latency_ms}
+            set_status("running", last_infer_at=time.time(), latency_ms=latency_ms)
+
+            body = json.dumps(response).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception as exc:
+            set_status("degraded", reason=str(exc))
+            body = json.dumps({"status": "error", "message": str(exc)}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def main():
+    loaded = {path: engine.is_loaded for path, engine in engines.items()}
+    set_status("running", models_loaded=loaded)
+    server = HTTPServer(("0.0.0.0", HEALTH_PORT), Handler)
+    print(
+        f"[npu_handler] listening on :{HEALTH_PORT} "
+        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, GET /health)"
+    )
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

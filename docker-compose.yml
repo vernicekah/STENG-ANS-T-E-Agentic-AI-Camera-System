@@ -1,0 +1,96 @@
+services:
+  event_broker:
+    image: bitnami/kafka:3.7
+    container_name: event_broker
+    ports:
+      - "9092:9092"
+    environment:
+      - KAFKA_CFG_NODE_ID=0
+      - KAFKA_CFG_PROCESS_ROLES=controller,broker
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://event_broker:9092
+      - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=0@event_broker:9093
+      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - ALLOW_PLAINTEXT_LISTENER=yes
+    volumes:
+      - kafka_data:/bitnami/kafka
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  camera:
+    build: ./services/camera
+    container_name: camera
+    devices:
+      - "/dev/video0:/dev/video0"
+    ports:
+      - "8081:8081"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=event_broker:9092
+      - CAMERA_DEVICE=/dev/video0
+      - CAMERA_TOPIC=camera.frames
+      - CAPTURE_INTERVAL_SEC=1
+      - HEALTH_PORT=8081
+    depends_on:
+      event_broker:
+        condition: service_healthy
+    restart: unless-stopped
+
+  event_handler:
+    build: ./services/event_handler
+    container_name: event_handler
+    ports:
+      - "8082:8082"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=event_broker:9092
+      - CAMERA_TOPIC=camera.frames
+      - EVENTS_TOPIC=events.detected
+      - HEALTH_PORT=8082
+    depends_on:
+      event_broker:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ai_agent:
+    build: ./services/ai_agent
+    container_name: ai_agent
+    ports:
+      - "8083:8083"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=event_broker:9092
+      - EVENTS_TOPIC=events.detected
+      - RESULTS_TOPIC=agent.results
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - HEALTH_PORT=8083
+    depends_on:
+      event_broker:
+        condition: service_healthy
+    restart: unless-stopped
+
+  npu_handler:
+    build: ./services/npu_handler
+    container_name: npu_handler
+    ports:
+      - "8084:8084"
+    volumes:
+      - ./services/npu_handler/models:/app/models:ro
+      # mera-env is a uv-managed venv, not a portable directory (see
+      # Dockerfile) — bind-mount it plus the interpreter it symlinks to,
+      # both from the host, at build/run time rather than baking either
+      # into the image. Override via .env if your host paths differ.
+      - ${MERA_ENV_HOST_PATH:-./mera-env}:/mera-env:ro
+      - ${MERA_UV_PYTHON_HOST_PATH:-/home/genai-pc-1/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu}:/home/genai-pc-1/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu:ro
+    environment:
+      - HEALTH_PORT=8084
+      - MODEL_PATH=/app/models/model.onnx
+      - DINO_MODEL_PATH=/app/models/dino.onnx
+      - VIDEOMAE_MODEL_PATH=/app/models/videomae
+      - VIDEOMAE_CLASSES_PATH=/app/models/videomae/classes.txt
+    restart: unless-stopped
+
+volumes:
+  kafka_data:
