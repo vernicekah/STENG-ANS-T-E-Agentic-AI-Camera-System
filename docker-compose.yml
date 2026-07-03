@@ -30,14 +30,12 @@ services:
     ports:
       - "8081:8081"
     environment:
-      - KAFKA_BOOTSTRAP_SERVERS=event_broker:9092
       - CAMERA_DEVICE=/dev/video0
-      - CAMERA_TOPIC=camera.frames
+      - EVENT_HANDLER_URL=http://event_handler:8082/frames
       - CAPTURE_INTERVAL_SEC=1
-      - HEALTH_PORT=8081
+      - SERVICE_PORT=8081
     depends_on:
-      event_broker:
-        condition: service_healthy
+      - event_handler
     restart: unless-stopped
 
   event_handler:
@@ -48,8 +46,9 @@ services:
     environment:
       - KAFKA_BOOTSTRAP_SERVERS=event_broker:9092
       - CAMERA_TOPIC=camera.frames
+      - CLIPS_TOPIC=camera.clips
       - EVENTS_TOPIC=events.detected
-      - HEALTH_PORT=8082
+      - SERVICE_PORT=8082
     depends_on:
       event_broker:
         condition: service_healthy
@@ -65,7 +64,7 @@ services:
       - EVENTS_TOPIC=events.detected
       - RESULTS_TOPIC=agent.results
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - HEALTH_PORT=8083
+      - SERVICE_PORT=8083
     depends_on:
       event_broker:
         condition: service_healthy
@@ -85,7 +84,7 @@ services:
       - ${MERA_ENV_HOST_PATH:-./mera-env}:/mera-env:ro
       - ${MERA_UV_PYTHON_HOST_PATH:-/home/genai-pc-1/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu}:/home/genai-pc-1/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu:ro
     environment:
-      - HEALTH_PORT=8084
+      - SERVICE_PORT=8084
       - MODEL_PATH=/app/models/model.onnx
       - DINO_MODEL_PATH=/app/models/dino.onnx
       - VIDEOMAE_MODEL_PATH=/app/models/videomae

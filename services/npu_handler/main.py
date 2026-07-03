@@ -17,9 +17,9 @@ from tokenizers import Tokenizer
 import mera
 from mera_models.utils import flags_to_dict, get_target, get_device_target, set_seeds
 
-HEALTH_PORT = int(os.environ.get("HEALTH_PORT", "8084"))
+SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
 MODEL_PATH = os.environ.get("MODEL_PATH", "/app/models/model.onnx")
-DINO_MODEL_PATH = os.environ.get("DINO_MODEL_PATH", "/app/models/dino.onnx")
+DINO_MODEL_PATH = os.environ.get("DINO_MODEL_PATH", "/app/models/deploy_dino3-vitb")
 DINO_TARGET = os.environ.get("DINO_TARGET", "ip")
 DINO_DEVICE = os.environ.get("DINO_DEVICE", "sakura2")
 
@@ -75,9 +75,19 @@ class DinoEngine(InferenceBackend):
     """DINO-style patch-similarity model, served either via a compiled MERA
     deployment (model_path is a directory) or a plain ONNX Runtime session
     (model_path is a file). Falls back to a placeholder if nothing is mounted.
+
+    Two inference modes, chosen by which argument infer()/infer_clip() gets:
+      - point mode (default): pass `point=(x, y)`; every patch in the frame
+        is compared against the patch under that point.
+      - query-image mode: pass `query_image_bgr`, a separate reference image
+        whose mean-pooled, normalized patch embedding is compared against
+        every patch in the target frame -- i.e. "find this object anywhere
+        in the frame" instead of "what does this pixel match".
     """
 
     DEFAULT_INPUT_SIZE = (686, 518)  # (width, height)
+    NUM_PREFIX_TOKENS = 5  # CLS + 4 register tokens
+    DEFAULT_QUERY_THRESHOLD = 0.75
 
     def __init__(self, model_path: str, target_str: str = "ip", device_str: str = "sakura2"):
         self.target_str = target_str
@@ -118,9 +128,27 @@ class DinoEngine(InferenceBackend):
 
         return img.astype(np.float32)
 
-    @staticmethod # over lay the similarity map on the original image and draw the query point 
-    def _postprocess_output(outputs: np.ndarray, image_bgr: np.ndarray, point) -> np.ndarray:
-        patch_tokens = outputs[0, 5:, :]
+    def _run_model(self, image_bgr: np.ndarray, size) -> np.ndarray:
+        pixel_values = self._preprocess_image(image_bgr, size)
+        if isinstance(self.predictor, ort.InferenceSession):
+            return self.predictor.run(None, {"pixel_values": pixel_values})[0]
+        return self.predictor.set_input(pixel_values).run().get_outputs()[0]
+
+    @classmethod
+    def _get_patch_tokens(cls, outputs: np.ndarray) -> np.ndarray:
+        tokens = outputs[0, cls.NUM_PREFIX_TOKENS:, :]
+        norms = np.linalg.norm(tokens, axis=1, keepdims=True) + 1e-8
+        return tokens / norms
+
+    def _build_query_embedding(self, query_image_bgr: np.ndarray, size) -> np.ndarray:
+        outputs = self._run_model(query_image_bgr, size)
+        patch_tokens = self._get_patch_tokens(outputs)
+        mean_vec = patch_tokens.mean(axis=0)
+        return mean_vec / (np.linalg.norm(mean_vec) + 1e-8)
+
+    @classmethod  # overlay the similarity map on the original image and draw the query point
+    def _postprocess_query_point(cls, outputs: np.ndarray, image_bgr: np.ndarray, point) -> np.ndarray:
+        patch_tokens = cls._get_patch_tokens(outputs)
         num_patches = int(patch_tokens.shape[0] ** 0.5)
 
         orig_h, orig_w = image_bgr.shape[:2]
@@ -132,10 +160,9 @@ class DinoEngine(InferenceBackend):
         patch_idx = patch_y * num_patches + patch_x
 
         # Cosine similarity between the query patch and all patch tokens
+        # (patch_tokens is already L2-normalized by _get_patch_tokens)
         query = patch_tokens[patch_idx]
-        query_norm = query / (np.linalg.norm(query) + 1e-8)
-        tokens_norm = patch_tokens / (np.linalg.norm(patch_tokens, axis=1, keepdims=True) + 1e-8)
-        similarity = tokens_norm @ query_norm  # (num_patches^2,)
+        similarity = patch_tokens @ query  # (num_patches^2,)
 
         # Reshape, normalize, resize back to original image size
         sim_map = similarity.reshape(num_patches, num_patches)
@@ -152,7 +179,44 @@ class DinoEngine(InferenceBackend):
 
         return overlay
 
-    def infer(self, image_bgr: np.ndarray, point=None, model_flags=None) -> dict:
+    @classmethod
+    def _postprocess_query_image(
+        cls, outputs: np.ndarray, image_bgr: np.ndarray, query_vec: np.ndarray, threshold: float
+    ):
+        """Returns (overlay, bbox, max_similarity). bbox is None if nothing
+        in the frame clears `threshold`.
+        """
+        patch_tokens = cls._get_patch_tokens(outputs)
+        num_patches = int(patch_tokens.shape[0] ** 0.5)
+        orig_h, orig_w = image_bgr.shape[:2]
+
+        similarity = patch_tokens @ query_vec  # patch_tokens is already L2-normalized
+        sim_map = similarity.reshape(num_patches, num_patches)
+        sim_norm = (sim_map - sim_map.min()) / (sim_map.max() - sim_map.min() + 1e-8)
+        sim_resized = cv2.resize(sim_norm, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+
+        sim_colored = cv2.applyColorMap((sim_resized * 255).astype(np.uint8), cv2.COLORMAP_JET)
+        overlay = cv2.addWeighted(image_bgr, 0.55, sim_colored, 0.45, 0)
+
+        bbox = None
+        mask = (sim_resized >= threshold).astype(np.uint8)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            largest = max(contours, key=cv2.contourArea)
+            if cv2.contourArea(largest) > 100:
+                bbox = cv2.boundingRect(largest)
+                x, y, w, h = bbox
+                cv2.rectangle(overlay, (x, y), (x + w, y + h), (0, 255, 0), 2)
+
+        return overlay, bbox, float(sim_map.max())
+
+    def infer(
+        self,
+        image_bgr: np.ndarray,
+        point=None,
+        model_flags=None,
+        query_image_bgr: np.ndarray = None,
+    ) -> dict:
         if self.predictor is None:
             mean_bgr = image_bgr.mean(axis=(0, 1)).tolist()
             h, w = image_bgr.shape[:2]
@@ -164,16 +228,26 @@ class DinoEngine(InferenceBackend):
         flags = flags_to_dict(model_flags) if model_flags else {}
         width = int(flags.get("input_width", self.DEFAULT_INPUT_SIZE[0]))
         height = int(flags.get("input_height", self.DEFAULT_INPUT_SIZE[1]))
-        pixel_values = self._preprocess_image(image_bgr, (width, height))
+        size = (width, height)
 
-        if isinstance(self.predictor, ort.InferenceSession):
-            outputs = self.predictor.run(None, {"pixel_values": pixel_values})[0]
-        else:
-            outputs = self.predictor.set_input(pixel_values).run().get_outputs()[0]
+        if query_image_bgr is not None:
+            threshold = float(flags.get("threshold", self.DEFAULT_QUERY_THRESHOLD))
+            query_vec = self._build_query_embedding(query_image_bgr, size)
+            outputs = self._run_model(image_bgr, size)
+            overlay, bbox, max_similarity = self._postprocess_query_image(outputs, image_bgr, query_vec, threshold)
+            ok, buf = cv2.imencode(".jpg", overlay)
+            overlay_b64 = base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
 
+            return {
+                "mode": "dino_query",
+                "outputs": {"bbox": bbox, "max_similarity": max_similarity, "threshold": threshold},
+                "overlay_b64": overlay_b64,
+            }
+
+        outputs = self._run_model(image_bgr, size)
         h, w = image_bgr.shape[:2]
         query_point = point or (w // 2, h // 2)
-        overlay = self._postprocess_output(outputs, image_bgr, query_point)
+        overlay = self._postprocess_query_point(outputs, image_bgr, query_point)
         ok, buf = cv2.imencode(".jpg", overlay)
         overlay_b64 = base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
 
@@ -183,12 +257,21 @@ class DinoEngine(InferenceBackend):
             "overlay_b64": overlay_b64,
         }
 
-    def infer_clip(self, frames_bgr: list, point=None, model_flags=None) -> dict:
+    def infer_clip(
+        self,
+        frames_bgr: list,
+        point=None,
+        model_flags=None,
+        query_image_bgr: np.ndarray = None,
+    ) -> dict:
         if not frames_bgr:
             raise ValueError("empty clip")
         return {
             "mode": "dino_clip",
-            "frames": [self.infer(frame, point=point, model_flags=model_flags) for frame in frames_bgr],
+            "frames": [
+                self.infer(frame, point=point, model_flags=model_flags, query_image_bgr=query_image_bgr)
+                for frame in frames_bgr
+            ],
         }
 
 
@@ -498,12 +581,9 @@ class VideoMAEEngine(InferenceBackend):
         return np.expand_dims(clip, axis=0).astype(np.float32)  # (1, T, C, H, W)
 
     def infer(self, image_bgr: np.ndarray) -> dict:
-        # VideoMAE needs a clip, not a single frame — call /infer_clip
-        # (payload {"frames_b64": [...]}) instead.
-        return {
-            "mode": "clip_required",
-            "outputs": {"frames_needed": self.NUM_FRAMES},
-        }
+        raise NotImplementedError(
+            f"VideoMAEEngine requires a clip; send {{'frames_b64': [...]}} instead of 'image_b64'"
+        )
 
     def infer_clip(self, frames_bgr: list) -> dict:
         if not frames_bgr:
@@ -595,7 +675,16 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         try:
             payload = json.loads(self.rfile.read(length))
-            extra_kwargs = {"text": payload["text"]} if isinstance(engine, InternVLEngine) and "text" in payload else {}
+            extra_kwargs = {}
+            if isinstance(engine, InternVLEngine) and "text" in payload:
+                extra_kwargs["text"] = payload["text"]
+            if isinstance(engine, DinoEngine):
+                if "point" in payload:
+                    extra_kwargs["point"] = tuple(payload["point"])
+                if "model_flags" in payload:
+                    extra_kwargs["model_flags"] = payload["model_flags"]
+                if "query_image_b64" in payload:
+                    extra_kwargs["query_image_bgr"] = self._decode_image(payload["query_image_b64"])
 
             start = time.time()
             if "frames_b64" in payload:
@@ -631,10 +720,10 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     loaded = {path: engine.is_loaded for path, engine in engines.items()}
     set_status("running", models_loaded=loaded)
-    server = HTTPServer(("0.0.0.0", HEALTH_PORT), Handler)
+    server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     print(
-        f"[npu_handler] listening on :{HEALTH_PORT} "
-        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, GET /health)"
+        f"[npu_handler] listening on :{SERVICE_PORT} "
+        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae)"
     )
     server.serve_forever()
 
