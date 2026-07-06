@@ -189,7 +189,7 @@ def capture_loop(cap):
             clips_saved += 1
             set_status("running", clips_saved=clips_saved, last_clip=path, last_capture_at=time.time())
             print(f"[camera] saved {CLIP_DURATION_SEC}s clip to {path}")
-            if start_time > 24 * 3600:  # only prune once per day
+            if time.time() - start_time > 24 * 3600:  # only prune once per day
                 start_time = time.time()
                 prune_old_clips()
 
