@@ -2,22 +2,29 @@ import base64
 import json
 import os
 import signal
-import tempfile
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-import cv2
 from kafka import KafkaProducer
 
-CAMERA_TOPIC = os.environ.get("CAMERA_TOPIC", "camera.frames")
-CLIPS_TOPIC = os.environ.get("CLIPS_TOPIC", "camera.clips")
-EVENTS_TOPIC = os.environ.get("EVENTS_TOPIC", "events.detected")
-KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "event_broker:9092")
-SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8082"))
-NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", "http://npu_handler:8084/infer/dino")
-NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", "10"))
+from services.event_handler.video_helper import classify_clip, extract_clip_frames_b64
+from services.event_handler.config_loader import CONFIG
+
+# TODO: load a real CLIP model/processor and set CLIP_DEVICE accordingly so
+# classify_clip() in determine_event_type() can actually run.
+CLIP_MODEL = None
+CLIP_PROCESSOR = None
+CLIP_DEVICE = None
+
+CAMERA_TOPIC = os.environ.get("CAMERA_TOPIC", CONFIG.get("kafka", "camera_topic"))
+CLIPS_TOPIC = os.environ.get("CLIPS_TOPIC", CONFIG.get("kafka", "clips_topic"))
+EVENTS_TOPIC = os.environ.get("EVENTS_TOPIC", CONFIG.get("kafka", "events_topic"))
+KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", CONFIG.get("kafka", "bootstrap_servers"))
+SERVICE_PORT = int(os.environ.get("SERVICE_PORT", CONFIG.get("server", "service_port")))
+NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_url"))
+NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -93,31 +100,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def _extract_clip_frames_b64(clip_bytes):
-    """Decode an mp4 clip into its frames, each re-encoded as a jpg base64
-    string, so they can be sent as `frames_b64` to npu_handler.
-    """
-    with tempfile.NamedTemporaryFile(suffix=".mp4") as tmp:
-        tmp.write(clip_bytes)
-        tmp.flush()
-        cap = cv2.VideoCapture(tmp.name)
-        try:
-            frames_b64 = []
-            while True:
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                ok, buf = cv2.imencode(".jpg", frame)
-                if not ok:
-                    raise RuntimeError("failed to encode clip frame")
-                frames_b64.append(base64.b64encode(buf.tobytes()).decode("ascii"))
-        finally:
-            cap.release()
-    if not frames_b64:
-        raise ValueError("clip contained no readable frames")
-    return frames_b64
-
-
 def send_to_npu(data, kind="frame"):
     """Send data to the NPU_handler/dino via http.
 
@@ -127,7 +109,7 @@ def send_to_npu(data, kind="frame"):
     """
     try:
         if kind == "clip":
-            body = {"frames_b64": _extract_clip_frames_b64(data)}
+            body = {"frames_b64": extract_clip_frames_b64(data)}
         else:
             body = {"image_b64": base64.b64encode(data).decode("ascii")}
 
@@ -148,11 +130,17 @@ def send_to_npu(data, kind="frame"):
 
 _shutdown_event = threading.Event()
 
-def determine_event_type(npu_result):
-    """Determine the event type based on the NPU result."""
-    pass
-    if 
-    
+def determine_event_type(kind, data, npu_result):
+    """Determine the event type based on the NPU result.
+
+    For clips, this additionally runs local CLIP-based classification
+    (clip_helper.classify_clip) against BASELINE_PROMPTS, since npu_result
+    only carries per-frame DINO features, not a CLIP-comparable embedding.
+    """
+    if kind == "clip" and CLIP_MODEL is not None:
+        return classify_clip(data, CLIP_MODEL, CLIP_PROCESSOR, CLIP_DEVICE)
+    return None
+
 
 def npu_worker():
     while not _shutdown_event.is_set():
@@ -166,7 +154,7 @@ def npu_worker():
         print(f"[event_handler] republished {kind} to '{CAMERA_TOPIC}'")
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")
-            event_type = determine_event_type(result)
+            event_type = determine_event_type(kind, data, result)
 def main():
     Handler.producer = KafkaProducer(bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS)
     set_status("running")
