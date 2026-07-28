@@ -1,6 +1,6 @@
 services:
   event_broker:
-    image: bitnami/kafka:3.7
+    image: bitnamilegacy/kafka:3.7
     container_name: event_broker
     ports:
       - "9092:9092"
@@ -32,7 +32,7 @@ services:
     environment:
       - CAMERA_DEVICE=/dev/video0
       - EVENT_HANDLER_URL=http://event_handler:8082/frames
-      - CAPTURE_INTERVAL_SEC=1
+      - CAPTURE_INTERVAL_SEC=0.05
       - SERVICE_PORT=8081
     depends_on:
       - event_handler

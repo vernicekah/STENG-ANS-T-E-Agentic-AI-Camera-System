@@ -9,6 +9,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import cv2
 
+from unattended_object_algo import UnattendedObjectDetector, DetectorConfig
+from config_loader import CONFIG
+
 CAPTURE_INTERVAL_SEC = float(os.environ.get("CAPTURE_INTERVAL_SEC", "1"))
 CAMERA_DEVICE = os.environ.get("CAMERA_DEVICE", "/dev/video0")
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8081"))
@@ -25,12 +28,42 @@ WARMUP_FRAMES = 5
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
 
+_latest_frame_lock = threading.Lock()
+_latest_frame_jpg = None
+
+_det_cfg = CONFIG["detector"]
+_unattended_detector = UnattendedObjectDetector(DetectorConfig(
+    kernel_size=_det_cfg.getint("kernel_size"),
+    morph_iterations=_det_cfg.getint("morph_iterations"),
+    canny_low=_det_cfg.getint("canny_low"),
+    canny_high=_det_cfg.getint("canny_high"),
+    diff_threshold=_det_cfg.getint("diff_threshold"),
+    warmup_frames=_det_cfg.getint("warmup_frames"),
+    offsets=tuple(int(x) for x in _det_cfg.get("offsets").split(",")),
+    min_object_area=_det_cfg.getint("min_object_area"),
+    max_object_area=_det_cfg.getint("max_object_area"),
+    confirm_frames=_det_cfg.getint("confirm_frames"),
+    centroid_tolerance=_det_cfg.getfloat("centroid_tolerance"),
+    border_margin=_det_cfg.getint("border_margin"),
+    max_aspect_ratio=_det_cfg.getfloat("max_aspect_ratio"),
+    edge_close_kernel_size=_det_cfg.getint("edge_close_kernel_size"),
+))
+
 
 def set_status(status: str, **detail):
     with _state_lock:
         _state["status"] = status
         _state["last_update"] = time.time()
         _state["detail"] = detail
+
+
+def set_latest_frame(frame):
+    """Stash the most recently captured frame (as jpg bytes) for /stream."""
+    global _latest_frame_jpg
+    ok, buf = cv2.imencode(".jpg", frame)
+    if ok:
+        with _latest_frame_lock:
+            _latest_frame_jpg = buf.tobytes()
 
 
 def open_camera():
@@ -131,12 +164,17 @@ def send_clip_to_npu(frames, timeout=5):
         return {"status": "error", "message": str(exc)}
 
 
-class HealthHandler(BaseHTTPRequestHandler):
+class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path != "/health":
+        if self.path == "/health":
+            self._serve_health()
+        elif self.path == "/stream":
+            self._serve_stream()
+        else:
             self.send_response(404)
             self.end_headers()
-            return
+
+    def _serve_health(self):
         with _state_lock:
             body = json.dumps(_state).encode("utf-8")
         self.send_response(200)
@@ -145,13 +183,32 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_stream(self):
+        """MJPEG stream, viewable by pointing a browser at /stream."""
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.end_headers()
+        try:
+            while True:
+                with _latest_frame_lock:
+                    jpg = _latest_frame_jpg
+                if jpg is not None:
+                    self.wfile.write(b"--frame\r\n")
+                    self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                    self.wfile.write(f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii"))
+                    self.wfile.write(jpg)
+                    self.wfile.write(b"\r\n")
+                time.sleep(max(CAPTURE_INTERVAL_SEC, 0.05))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def log_message(self, *args):
         pass
 
 
-def serve_health():
-    server = HTTPServer(("0.0.0.0", SERVICE_PORT), HealthHandler)
-    print(f"[camera] health check listening on :{SERVICE_PORT} (GET /health)")
+def serve_http():
+    server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
+    print(f"[camera] listening on :{SERVICE_PORT} (GET /health, GET /stream)")
     server.serve_forever()
 
 
@@ -181,7 +238,10 @@ def capture_loop(cap):
         clip_start = time.time()
         try:
             while time.time() - clip_start < CLIP_DURATION_SEC:
-                frames.append(capture_image(cap))
+                frame = capture_image(cap)
+                frames.append(frame)
+                annotated, _unattended = _unattended_detector.process_frame(frame)
+                set_latest_frame(annotated)
                 time.sleep(CAPTURE_INTERVAL_SEC)
 
             path = save_clips(frames, prefix="clip")
@@ -199,7 +259,7 @@ def capture_loop(cap):
 
 
 def main():
-    threading.Thread(target=serve_health, daemon=True).start()
+    threading.Thread(target=serve_http, daemon=True).start()
 
     cap = open_camera()
     warm_up_camera(cap)

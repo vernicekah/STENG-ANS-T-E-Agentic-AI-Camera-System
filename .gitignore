@@ -1,2 +1,3 @@
 mera-env/*
 services/npu_handler/models/*
+.env

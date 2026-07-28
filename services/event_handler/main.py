@@ -1,16 +1,17 @@
 import base64
 import json
 import os
+import queue
 import signal
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from kafka import KafkaProducer
 
-from services.event_handler.video_helper import classify_clip, extract_clip_frames_b64
-from services.event_handler.config_loader import CONFIG
+from video_helper import classify_clip, extract_clip_frames_b64
+from config_loader import CONFIG
 
 # TODO: load a real CLIP model/processor and set CLIP_DEVICE accordingly so
 # classify_clip() in determine_event_type() can actually run.
@@ -44,14 +45,42 @@ def add_to_internal_buffer(data, kind="frame"):
         buffer_queue.append((kind, data))
 
 
+_activity_subscribers_lock = threading.Lock()
+_activity_subscribers = set()
+
+
+def publish_activity(direction: str, **fields):
+    """Broadcast an in/out traffic event to any /activity/stream listeners.
+
+    `direction` is "in" or "out"; extra fields (kind, bytes, mode, etc.) ride
+    along as-is. Subscribers with a full queue are dropped rather than
+    blocking the caller (npu_worker/do_POST), since this is best-effort
+    observability, not a delivery-guaranteed channel.
+    """
+    event = {"ts": time.time(), "direction": direction, **fields}
+    with _activity_subscribers_lock:
+        subscribers = list(_activity_subscribers)
+    for subscriber in subscribers:
+        try:
+            subscriber.put_nowait(event)
+        except queue.Full:
+            with _activity_subscribers_lock:
+                _activity_subscribers.discard(subscriber)
+
+
 class Handler(BaseHTTPRequestHandler):
     producer: KafkaProducer = None
 
     def do_GET(self):
-        if self.path != "/health":
+        if self.path == "/health":
+            self._serve_health()
+        elif self.path == "/activity/stream":
+            self._serve_activity_stream()
+        else:
             self.send_response(404)
             self.end_headers()
-            return
+
+    def _serve_health(self):
         with _state_lock:
             body = json.dumps(_state).encode("utf-8")
         self.send_response(200)
@@ -59,6 +88,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_activity_stream(self):
+        """SSE feed of every in/out event (received frame/clip, sent to npu,
+        npu result, determined event type) as it happens.
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        subscriber = queue.Queue(maxsize=100)
+        with _activity_subscribers_lock:
+            _activity_subscribers.add(subscriber)
+        try:
+            while True:
+                event = subscriber.get()
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with _activity_subscribers_lock:
+                _activity_subscribers.discard(subscriber)
 
     def do_POST(self):
         routes = {
@@ -78,6 +131,7 @@ class Handler(BaseHTTPRequestHandler):
             data = base64.b64decode(payload[field])
 
             add_to_internal_buffer(data, kind=kind) # kind = "clip" or "frame" depend on the route received from camera
+            publish_activity("in", source="camera", kind=kind, bytes=len(data))
             set_status("running", **{f"last_{kind}_at": time.time()})
             response = {"status": "success"}
             status_code = 200
@@ -114,6 +168,7 @@ def send_to_npu(data, kind="frame"):
             body = {"image_b64": base64.b64encode(data).decode("ascii")}
 
         payload = json.dumps(body).encode("utf-8")
+        publish_activity("out", target="npu_handler", kind=kind, bytes=len(payload))
         request = urllib.request.Request(
             NPU_HANDLER_URL,
             data=payload,
@@ -121,9 +176,12 @@ def send_to_npu(data, kind="frame"):
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=NPU_REQUEST_TIMEOUT) as response:
-            return json.loads(response.read())
+            result = json.loads(response.read())
+            publish_activity("in", source="npu_handler", kind=kind, mode=result.get("mode"), latency_ms=result.get("latency_ms"))
+            return result
     except Exception as exc:
         set_status("degraded", reason=f"Failed to send to NPU: {exc}")
+        publish_activity("in", source="npu_handler", kind=kind, error=str(exc))
         print(f"[event_handler] Failed to send to NPU: {exc}")
 
 
@@ -155,6 +213,8 @@ def npu_worker():
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")
             event_type = determine_event_type(kind, data, result)
+            if event_type is not None:
+                publish_activity("out", target="events", kind=kind, event_type=event_type)
 def main():
     Handler.producer = KafkaProducer(bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS)
     set_status("running")
@@ -162,7 +222,8 @@ def main():
     worker = threading.Thread(target=npu_worker, daemon=True)
     worker.start()
 
-    server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
+    server = ThreadingHTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
+    server.daemon_threads = True  # don't let a lingering /activity/stream connection block shutdown
 
     def handle_signal(signum, frame):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -170,7 +231,7 @@ def main():
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    print(f"[event_handler] listening on :{SERVICE_PORT} (POST /frames, POST /clips, GET /health)")
+    print(f"[event_handler] listening on :{SERVICE_PORT} (POST /frames, POST /clips, GET /health, GET /activity/stream)")
     print(f"[event_handler] republishing frames -> '{CAMERA_TOPIC}', clips -> '{CLIPS_TOPIC}'")
     try:
         server.serve_forever()

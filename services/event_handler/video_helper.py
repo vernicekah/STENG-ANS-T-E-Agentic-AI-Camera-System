@@ -4,7 +4,7 @@ import tempfile
 import cv2
 import numpy as np
 
-from services.event_handler.config_loader import CONFIG
+from config_loader import CONFIG
 
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 
