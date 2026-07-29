@@ -29,10 +29,13 @@ services:
       - "/dev/video0:/dev/video0"
     ports:
       - "8081:8081"
+      - "8085:8085"
     environment:
       - CAMERA_DEVICE=/dev/video0
       - EVENT_HANDLER_URL=http://event_handler:8082/frames
       - CAPTURE_INTERVAL_SEC=0.05
+      - CLIP_DURATION_SEC=5
+      - CAPTURE_DELAY_SEC=10
       - SERVICE_PORT=8081
     depends_on:
       - event_handler
@@ -83,12 +86,18 @@ services:
       # into the image. Override via .env if your host paths differ.
       - ${MERA_ENV_HOST_PATH:-./mera-env}:/mera-env:ro
       - ${MERA_UV_PYTHON_HOST_PATH:-/home/genai-pc-1/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu}:/home/genai-pc-1/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu:ro
+      # yoloe.py's set_classes() triggers ultralytics to download this ~572MB
+      # text encoder into its CWD (/app) on every fresh container -- mount the
+      # already-downloaded copy so it's never re-fetched (and never corrupted
+      # by a container recreate interrupting the download mid-transfer).
+      - ./mobileclip_blt.ts:/app/mobileclip_blt.ts:ro
     environment:
       - SERVICE_PORT=8084
       - MODEL_PATH=/app/models/model.onnx
       - DINO_MODEL_PATH=/app/models/dino.onnx
       - VIDEOMAE_MODEL_PATH=/app/models/videomae
       - VIDEOMAE_CLASSES_PATH=/app/models/videomae/classes.txt
+      - YOLOE_MODEL_PATH=/app/models/yoloe-v8s-seg.pt
     restart: unless-stopped
 
 volumes:

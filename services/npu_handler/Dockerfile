@@ -1,5 +1,7 @@
 FROM python:3.11-slim
 
+ENV PYTHONUNBUFFERED=1
+
 # cv2 (already installed in the bind-mounted mera-env, see below) still
 # dynamically links against these system libs at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -13,11 +15,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # first unpacked it. None of that survives a COPY. Instead it — and the uv
 # python directory it points to — are bind-mounted at runtime from the host
 # (see docker-compose.yml). It already provides everything this service
-# needs: numpy, cv2, onnxruntime, PIL, tokenizers, mera, mera_models.
+# needs: numpy, cv2, onnxruntime, PIL, tokenizers, mera, mera_models,
+# torch, ultralytics (for yoloe.py).
 ENV PATH="/mera-env/bin:${PATH}"
 
 WORKDIR /app
-COPY main.py .
+COPY main.py yoloe.py ./
 
 EXPOSE 8084
 CMD ["python", "main.py"]

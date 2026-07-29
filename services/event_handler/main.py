@@ -26,6 +26,7 @@ KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", CONFIG.get("
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", CONFIG.get("server", "service_port")))
 NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_url"))
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
+CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -186,6 +187,25 @@ def send_to_npu(data, kind="frame"):
 
 
 
+def send_overlay_clip_to_camera(frames_b64, timeout=10):
+    """POST a clip's worth of annotated (jpg-b64) frames back to camera's
+    /overlay route in one request; camera assembles them into an mp4 that
+    its OVERLAY_STREAM_PORT/stream then serves as a download.
+    """
+    try:
+        payload = json.dumps({"frames_b64": frames_b64}).encode("utf-8")
+        request = urllib.request.Request(
+            CAMERA_OVERLAY_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=timeout):
+            pass
+    except Exception as exc:
+        print(f"[event_handler] Failed to send overlay clip to camera: {exc}")
+
+
 _shutdown_event = threading.Event()
 
 def determine_event_type(kind, data, npu_result):
@@ -212,6 +232,15 @@ def npu_worker():
         print(f"[event_handler] republished {kind} to '{CAMERA_TOPIC}'")
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")
+            if result.get("mode") == "yoloe_clip":
+                per_frame_modes = [fr.get("mode") for fr in result.get("frames", [])]
+                overlay_frames = [
+                    fr["overlay_b64"] for fr in result.get("frames", []) if fr.get("overlay_b64")
+                ]
+                print(f"[event_handler] yoloe_clip: {len(overlay_frames)}/{len(per_frame_modes)} frames had overlays, per-frame modes={set(per_frame_modes)}")
+                if overlay_frames:
+                    send_overlay_clip_to_camera(overlay_frames)
+                    publish_activity("out", target="camera", kind=kind, frames=len(overlay_frames))
             event_type = determine_event_type(kind, data, result)
             if event_type is not None:
                 publish_activity("out", target="events", kind=kind, event_type=event_type)

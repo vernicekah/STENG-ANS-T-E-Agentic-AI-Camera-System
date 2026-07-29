@@ -17,6 +17,8 @@ from tokenizers import Tokenizer
 import mera
 from mera_models.utils import flags_to_dict, get_target, get_device_target, set_seeds
 
+from yoloe import YOLOEEngine
+
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
 MODEL_PATH = os.environ.get("MODEL_PATH", "/app/models/model.onnx")
 DINO_MODEL_PATH = os.environ.get("DINO_MODEL_PATH", "/app/models/deploy_dino3-vitb")
@@ -34,6 +36,10 @@ VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", "/app/models/videoma
 VIDEOMAE_TARGET = os.environ.get("VIDEOMAE_TARGET", "ip")
 VIDEOMAE_DEVICE = os.environ.get("VIDEOMAE_DEVICE", "sakura2")
 VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", "/app/models/videomae/classes.txt")
+
+YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", "/app/models/yoloe-v8s-seg.pt")
+YOLOE_CONF = float(os.environ.get("YOLOE_CONF", "0.25"))
+YOLOE_CLASSES = os.environ.get("YOLOE_CLASSES")  # comma-separated; falls back to yoloe.DEFAULT_CLASSES if unset
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -638,6 +644,11 @@ engines: dict[str, InferenceBackend] = {
         target=VIDEOMAE_TARGET,
         device=VIDEOMAE_DEVICE,
         classes_path=VIDEOMAE_CLASSES_PATH,
+    ),
+    "/infer/yoloe": YOLOEEngine(
+        YOLOE_MODEL_PATH,
+        conf=YOLOE_CONF,
+        classes=YOLOE_CLASSES.split(",") if YOLOE_CLASSES else None,
     ),
 }
 

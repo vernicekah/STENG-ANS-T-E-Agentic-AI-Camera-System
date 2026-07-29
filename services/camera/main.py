@@ -5,9 +5,10 @@ import shutil
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
+import numpy as np
 
 from unattended_object_algo import UnattendedObjectDetector, DetectorConfig
 from config_loader import CONFIG
@@ -15,13 +16,16 @@ from config_loader import CONFIG
 CAPTURE_INTERVAL_SEC = float(os.environ.get("CAPTURE_INTERVAL_SEC", "1"))
 CAMERA_DEVICE = os.environ.get("CAMERA_DEVICE", "/dev/video0")
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8081"))
+OVERLAY_STREAM_PORT = int(os.environ.get("OVERLAY_STREAM_PORT", "8085"))
 EVENT_HANDLER_URL = os.environ.get("EVENT_HANDLER_URL", "http://event_handler:8082/frames")
 EVENT_HANDLER_CLIPS_URL = os.environ.get("EVENT_HANDLER_CLIPS_URL", "http://event_handler:8082/clips")
 NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", "http://npu_handler:8084/infer/dino")
 NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", "http://npu_handler:8084/infer/videomae")
 CLIPS_DIR = os.environ.get("CLIPS_DIR", "/app/clips")
+OVERLAY_CLIPS_DIR = os.environ.get("OVERLAY_CLIPS_DIR", "/app/overlay_clips")
 CLIP_FPS = float(os.environ.get("CLIP_FPS", "10"))
 CLIP_DURATION_SEC = float(os.environ.get("CLIP_DURATION_SEC", "5"))
+CAPTURE_DELAY_SEC = float(os.environ.get("CAPTURE_DELAY_SEC", "0"))
 CLIP_RETENTION_DAYS = float(os.environ.get("CLIP_RETENTION_DAYS", "7"))
 WARMUP_FRAMES = 5
 
@@ -30,6 +34,9 @@ _state = {"status": "starting", "last_update": None, "detail": {}}
 
 _latest_frame_lock = threading.Lock()
 _latest_frame_jpg = None
+
+_latest_overlay_lock = threading.Lock()
+_latest_overlay_clip_path = None
 
 _det_cfg = CONFIG["detector"]
 _unattended_detector = UnattendedObjectDetector(DetectorConfig(
@@ -64,6 +71,36 @@ def set_latest_frame(frame):
     if ok:
         with _latest_frame_lock:
             _latest_frame_jpg = buf.tobytes()
+
+
+def save_overlay_clip(frames):
+    """Assemble annotated frames (from event_handler's /overlay POST) into an
+    mp4 and atomically swap it in as the file OVERLAY_STREAM_PORT's /stream
+    serves for download -- kept separate from the raw live feed's
+    SERVICE_PORT/stream so this bursty, clip-delayed content never interrupts
+    the live view.
+    """
+    global _latest_overlay_clip_path
+    if not frames:
+        return
+    os.makedirs(OVERLAY_CLIPS_DIR, exist_ok=True)
+    # cv2.VideoWriter picks its muxer from the file extension, so the temp
+    # name must still end in .mp4 -- a .tmp suffix makes it silently fail to
+    # open (no exception, just no file), which then breaks the os.replace below.
+    tmp_path = os.path.join(OVERLAY_CLIPS_DIR, "latest.tmp.mp4")
+    final_path = os.path.join(OVERLAY_CLIPS_DIR, "latest.mp4")
+
+    h, w = frames[0].shape[:2]
+    writer = cv2.VideoWriter(tmp_path, cv2.VideoWriter_fourcc(*"mp4v"), CLIP_FPS, (w, h))
+    try:
+        for frame in frames:
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    os.replace(tmp_path, final_path)  # atomic, so a concurrent GET never sees a partial file
+    with _latest_overlay_lock:
+        _latest_overlay_clip_path = final_path
 
 
 def open_camera():
@@ -206,9 +243,80 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class OverlayHandler(BaseHTTPRequestHandler):
+    """Separate server (OVERLAY_STREAM_PORT) dedicated to the annotated
+    clip frames npu_handler/event_handler push back -- kept off SERVICE_PORT
+    so this bursty, clip-delayed feed never interrupts the raw live /stream.
+    """
+
+    def do_GET(self):
+        if self.path != "/stream":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        with _latest_overlay_lock:
+            path = _latest_overlay_clip_path
+        if path is None or not os.path.exists(path):
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        with open(path, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Disposition", 'attachment; filename="overlay_clip.mp4"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/overlay":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            payload = json.loads(self.rfile.read(length))
+            frames = []
+            for frame_b64 in payload["frames_b64"]:
+                buf = np.frombuffer(base64.b64decode(frame_b64), dtype=np.uint8)
+                frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                if frame is not None:
+                    frames.append(frame)
+            save_overlay_clip(frames)
+            print(f"[camera] received {len(frames)} overlay frames, saved to {OVERLAY_CLIPS_DIR}/latest.mp4")
+            response = {"status": "success"}
+            status_code = 200
+        except Exception as exc:
+            print(f"[camera] /overlay failed: {exc}")
+            response = {"status": "error", "message": str(exc)}
+            status_code = 400
+
+        body = json.dumps(response).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
 def serve_http():
-    server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
+    server = ThreadingHTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
+    server.daemon_threads = True  # don't let a lingering /stream connection block shutdown
     print(f"[camera] listening on :{SERVICE_PORT} (GET /health, GET /stream)")
+    server.serve_forever()
+
+
+def serve_overlay_http():
+    server = ThreadingHTTPServer(("0.0.0.0", OVERLAY_STREAM_PORT), OverlayHandler)
+    server.daemon_threads = True
+    print(f"[camera] overlay listening on :{OVERLAY_STREAM_PORT} (GET /stream, POST /overlay)")
     server.serve_forever()
 
 
@@ -257,9 +365,13 @@ def capture_loop(cap):
             set_status("degraded", reason=str(exc))
             print(f"[camera] capture error: {exc}")
 
+        if CAPTURE_DELAY_SEC > 0:
+            time.sleep(CAPTURE_DELAY_SEC)
+
 
 def main():
     threading.Thread(target=serve_http, daemon=True).start()
+    threading.Thread(target=serve_overlay_http, daemon=True).start()
 
     cap = open_camera()
     warm_up_camera(cap)
