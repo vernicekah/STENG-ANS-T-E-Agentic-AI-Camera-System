@@ -366,7 +366,15 @@ def capture_loop(cap):
             print(f"[camera] capture error: {exc}")
 
         if CAPTURE_DELAY_SEC > 0:
-            time.sleep(CAPTURE_DELAY_SEC)
+            # Keep the live /stream updating during the gap between clips --
+            # these frames are shown and run through the unattended-object
+            # detector like any other, just not accumulated into a clip.
+            delay_start = time.time()
+            while time.time() - delay_start < CAPTURE_DELAY_SEC:
+                frame = capture_image(cap)
+                annotated, _unattended = _unattended_detector.process_frame(frame)
+                set_latest_frame(annotated)
+                time.sleep(CAPTURE_INTERVAL_SEC)
 
 
 def main():
