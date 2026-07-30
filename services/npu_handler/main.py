@@ -17,6 +17,20 @@ from tokenizers import Tokenizer
 import mera
 from mera_models.utils import flags_to_dict, get_target, get_device_target, set_seeds
 
+from collections import deque
+import tensorflow as tf
+from live_audio import AudioSettings, LiveAudioInput
+from yamnet_utils import (
+    Detection,
+    find_detections,
+    load_audio_lookup,
+    load_class_names,
+    load_yaml,
+    validate_aggregation_methods,
+    validate_lookup_classes,
+)
+
+
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
 MODEL_PATH = os.environ.get("MODEL_PATH", "/app/models/model.onnx")
 DINO_MODEL_PATH = os.environ.get("DINO_MODEL_PATH", "/app/models/deploy_dino3-vitb")
@@ -34,6 +48,11 @@ VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", "/app/models/videoma
 VIDEOMAE_TARGET = os.environ.get("VIDEOMAE_TARGET", "ip")
 VIDEOMAE_DEVICE = os.environ.get("VIDEOMAE_DEVICE", "sakura2")
 VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", "/app/models/videomae/classes.txt")
+
+YAMNET_MODEL_PATH = os.environ.get("YAMNET_MODEL_PATH","/app/models/yamnet",)
+YAMNET_CLASS_MAP_PATH = os.environ.get("YAMNET_CLASS_MAP_PATH","/app/models/yamnet_class_map.csv",)
+YAMNET_LOOKUP_PATH = os.environ.get("YAMNET_LOOKUP_PATH","/app/config/audio_lookup.yaml",)
+YAMNET_CONFIG_PATH = os.environ.get("YAMNET_CONFIG_PATH","/app/config/live_config.yaml",)
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -68,7 +87,30 @@ class InferenceBackend(ABC):
             raise ValueError("empty clip")
         return self.infer(frames_bgr[-1], **kwargs)
 
+class LiveAudioBackend(ABC):
+    """Common interface for continuously running audio engines."""
 
+    @property
+    @abstractmethod
+    def is_loaded(self) -> bool:
+        ...
+
+    @property
+    @abstractmethod
+    def is_running(self) -> bool:
+        ...
+
+    @abstractmethod
+    def start(self) -> None:
+        ...
+
+    @abstractmethod
+    def stop(self) -> None:
+        ...
+
+    @abstractmethod
+    def get_latest_result(self) -> dict:
+        ...
 
 
 class DinoEngine(InferenceBackend):
@@ -623,6 +665,442 @@ class VideoMAEEngine(InferenceBackend):
         return {"mode": "videomae", "outputs": {"predictions": predictions}}
 
 
+class YamnetEngine(LiveAudioBackend):
+    def __init__(
+        self,
+        model_path: str,
+        class_map_path: str,
+        lookup_path: str,
+        config_path: str,
+    ):
+        self.model_path = Path(model_path)
+        self.class_map_path = Path(class_map_path)
+        self.lookup_path = Path(lookup_path)
+        self.config_path = Path(config_path)
+
+        self.model = None
+        self.class_names: list[str] = []
+        self.class_lookup = {}
+
+        self.audio_settings: AudioSettings | None = None
+
+        self.window_samples = 0
+        self.hops_per_window = 0
+        self.decision_window_count = 5
+        self.decision_stride = 5
+        self.top_k = 10
+
+        self.priority_thresholds: dict[str, float] = {}
+        self.aggregation_methods: dict[str, str] = {}
+
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._result_lock = threading.Lock()
+
+        self._latest_result = {
+            "status": "starting",
+            "mode": "live_yamnet",
+            "detections": [],
+        }
+
+        self._load()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.model is not None
+
+    @property
+    def is_running(self) -> bool:
+        return (
+            self._thread is not None
+            and self._thread.is_alive()
+        )
+
+    def _load(self) -> None:
+        config = load_yaml(self.config_path)
+
+        audio_config = config.get("audio", {})
+        live_config = config.get(
+            "live_inference",
+            {},
+        )
+
+        sample_rate = int(
+            audio_config.get("sample_rate", 16000)
+        )
+
+        device = audio_config.get("device")
+
+        window_seconds = float(
+            live_config.get("window_seconds", 0.96)
+        )
+
+        hop_seconds = float(
+            live_config.get("hop_seconds", 0.48)
+        )
+
+        self.decision_window_count = int(
+            live_config.get(
+                "decision_window_count",
+                5,
+            )
+        )
+
+        self.decision_stride = int(
+            live_config.get(
+                "decision_stride",
+                self.decision_window_count,
+            )
+        )
+
+        self.top_k = int(live_config.get("top_k", 10))
+
+        warmup_runs = int(
+            live_config.get("warmup_runs", 1)
+        )
+
+        self.priority_thresholds = {
+            str(priority): float(threshold)
+            for priority, threshold
+            in live_config.get(
+                "priority_thresholds",
+                {
+                    "P1": 0.35,
+                    "P2": 0.50,
+                    "P3": 0.65,
+                    "P4": 1.00,
+                },
+            ).items()
+        }
+
+        self.aggregation_methods = {
+            str(priority): str(method).lower()
+            for priority, method
+            in live_config.get(
+                "aggregation",
+                {
+                    "P1": "max",
+                    "P2": "mean",
+                    "P3": "mean",
+                    "P4": "mean",
+                },
+            ).items()
+        }
+
+        if sample_rate != 16000:
+            raise ValueError(
+                "YAMNet expects a 16,000 Hz waveform."
+            )
+
+        if self.decision_window_count <= 0:
+            raise ValueError(
+                "decision_window_count must be greater than zero."
+            )
+
+        if self.decision_stride <= 0:
+            raise ValueError(
+                "decision_stride must be greater than zero."
+            )
+
+        if self.decision_stride > self.decision_window_count:
+            raise ValueError(
+                "decision_stride cannot be greater than "
+                "decision_window_count."
+            )
+
+        window_samples = round(
+            sample_rate * window_seconds
+        )
+
+        hop_samples = round(
+            sample_rate * hop_seconds
+        )
+
+        if window_samples % hop_samples != 0:
+            raise ValueError(
+                "window_seconds must be an exact multiple "
+                "of hop_seconds."
+            )
+
+        self.window_samples = window_samples
+        self.hops_per_window = (
+            window_samples // hop_samples
+        )
+
+        validate_aggregation_methods(
+            self.aggregation_methods
+        )
+
+        if not self.model_path.exists():
+            print(
+                f"[npu_handler] no YAMNet model at "
+                f"{self.model_path}"
+            )
+            return
+
+        self.class_names = load_class_names(
+            self.class_map_path
+        )
+
+        self.class_lookup = load_audio_lookup(
+            self.lookup_path
+        )
+
+        validate_lookup_classes(
+            self.class_names,
+            self.class_lookup,
+        )
+
+        print(
+            f"[npu_handler] loading YAMNet from "
+            f"{self.model_path}"
+        )
+
+        self.model = tf.saved_model.load(
+            str(self.model_path)
+        )
+
+        self.audio_settings = AudioSettings(
+            sample_rate=sample_rate,
+            channels=1,
+            hop_seconds=hop_seconds,
+            device=device,
+        )
+
+        silent_waveform = np.zeros(
+            self.window_samples,
+            dtype=np.float32,
+        )
+
+        for _ in range(warmup_runs):
+            self.model(silent_waveform)
+
+        print("[npu_handler] YAMNet loaded")
+
+    def start(self) -> None:
+        if not self.is_loaded:
+            print(
+                "[npu_handler] YAMNet not loaded; "
+                "live inference will not start"
+            )
+            return
+
+        if self.is_running:
+            return
+
+        self._stop_event.clear()
+
+        self._thread = threading.Thread(
+            target=self._run_live_loop,
+            name="yamnet-live-inference",
+            daemon=True,
+        )
+
+        self._thread.start()
+
+        print("[npu_handler] live YAMNet started")
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+        self._thread = None
+
+    def get_latest_result(self) -> dict:
+        with self._result_lock:
+            return dict(self._latest_result)
+
+    def _run_live_loop(self) -> None:
+        if self.audio_settings is None:
+            return
+
+        audio_hops: deque[np.ndarray] = deque(
+            maxlen=self.hops_per_window
+        )
+
+        decision_scores: deque[np.ndarray] = deque(
+            maxlen=self.decision_window_count
+        )
+
+        total_window_count = 0
+        windows_since_decision = 0
+        decision_number = 0
+
+        try:
+            with LiveAudioInput(
+                self.audio_settings
+            ) as microphone:
+
+                while not self._stop_event.is_set():
+                    try:
+                        newest_hop = microphone.read_hop(
+                            timeout=1.0
+                        )
+                    except TimeoutError:
+                        continue
+
+                    audio_hops.append(newest_hop)
+
+                    if len(audio_hops) < self.hops_per_window:
+                        continue
+
+                    waveform = np.concatenate(
+                        tuple(audio_hops)
+                    ).astype(np.float32)
+
+                    inference_start = time.perf_counter()
+
+                    scores, _, _ = self.model(waveform)
+
+                    inference_ms = (
+                        time.perf_counter()
+                        - inference_start
+                    ) * 1000
+
+                    window_scores = tf.reduce_mean(
+                        scores,
+                        axis=0,
+                    ).numpy()
+
+                    decision_scores.append(window_scores)
+
+                    total_window_count += 1
+                    windows_since_decision += 1
+
+                    enough_scores = (
+                        len(decision_scores)
+                        == self.decision_window_count
+                    )
+
+                    stride_reached = (
+                        windows_since_decision
+                        >= self.decision_stride
+                    )
+
+                    if not (
+                        enough_scores
+                        and stride_reached
+                    ):
+                        continue
+
+                    stacked_scores = np.stack(
+                        tuple(decision_scores),
+                        axis=0,
+                    )
+
+                    detections = find_detections(
+                        decision_scores=stacked_scores,
+                        class_names=self.class_names,
+                        class_lookup=self.class_lookup,
+                        priority_thresholds=(
+                            self.priority_thresholds
+                        ),
+                        aggregation_methods=(
+                            self.aggregation_methods
+                        ),
+                        top_k=self.top_k,
+                    )
+
+                    decision_number += 1
+
+                    latest_result = self._build_result(
+                        decision_number=decision_number,
+                        detections=detections,
+                        inference_ms=inference_ms,
+                        total_window_count=(
+                            total_window_count
+                        ),
+                        dropped_chunks=(
+                            microphone.dropped_chunks
+                        ),
+                    )
+
+                    with self._result_lock:
+                        self._latest_result = latest_result
+
+                    windows_since_decision = 0
+
+                    retain_count = (
+                        self.decision_window_count
+                        - self.decision_stride
+                    )
+
+                    if retain_count == 0:
+                        decision_scores.clear()
+                    else:
+                        retained = list(
+                            decision_scores
+                        )[-retain_count:]
+
+                        decision_scores.clear()
+                        decision_scores.extend(retained)
+
+        except Exception as exc:
+            with self._result_lock:
+                self._latest_result = {
+                    "status": "error",
+                    "mode": "live_yamnet",
+                    "message": str(exc),
+                    "timestamp": time.time(),
+                }
+
+            print(
+                f"[npu_handler] YAMNet error: {exc}"
+            )
+
+    def _build_result(
+        self,
+        decision_number: int,
+        detections: list[Detection],
+        inference_ms: float,
+        total_window_count: int,
+        dropped_chunks: int,
+    ) -> dict:
+        speech_detected = any(
+            detection.category == "human_speech"
+            for detection in detections
+        )
+
+        high_priority_detected = any(
+            detection.priority == "P1"
+            for detection in detections
+        )
+
+        return {
+            "status": "running",
+            "mode": "live_yamnet",
+            "decision_number": decision_number,
+            "total_window_count": total_window_count,
+            "inference_ms": inference_ms,
+            "speech_detected": speech_detected,
+            "call_whisper": speech_detected,
+            "high_priority_detected": (
+                high_priority_detected
+            ),
+            "dropped_audio_chunks": dropped_chunks,
+            "detections": [
+                {
+                    "class_name": detection.class_name,
+                    "score": detection.score,
+                    "category": detection.category,
+                    "priority": detection.priority,
+                }
+                for detection in detections
+            ],
+            "timestamp": time.time(),
+        }
+
+# audio model 
+yamnet_engine = YamnetEngine(
+    model_path=YAMNET_MODEL_PATH,
+    class_map_path=YAMNET_CLASS_MAP_PATH,
+    lookup_path=YAMNET_LOOKUP_PATH,
+    config_path=YAMNET_CONFIG_PATH,
+)
+
+# image model
 engines: dict[str, InferenceBackend] = {
     "/infer/dino": DinoEngine(DINO_MODEL_PATH, target_str=DINO_TARGET, device_str=DINO_DEVICE),
     "/infer/internvl": InternVLEngine(
@@ -641,9 +1119,26 @@ engines: dict[str, InferenceBackend] = {
     ),
 }
 
+# Continuous background engines, keyed by path like `engines` but polled with
+# GET instead of dispatched with POST -- there's no per-request image, so the
+# route just reports whatever the background thread most recently decided.
+live_engines: dict[str, LiveAudioBackend] = {
+    "/audio/yamnet": yamnet_engine,
+}
+
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        live_engine = live_engines.get(self.path)
+        if live_engine is not None:
+            body = json.dumps(live_engine.get_latest_result()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if self.path != "/health":
             self.send_response(404)
             self.end_headers()
@@ -719,11 +1214,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     loaded = {path: engine.is_loaded for path, engine in engines.items()}
+    loaded.update({path: engine.is_loaded for path, engine in live_engines.items()})
     set_status("running", models_loaded=loaded)
+
+    for engine in live_engines.values():
+        engine.start()
+
     server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
-        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae)"
+        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, GET /audio/yamnet)"
     )
     server.serve_forever()
 

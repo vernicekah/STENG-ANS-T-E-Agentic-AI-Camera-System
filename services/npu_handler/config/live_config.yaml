@@ -1,0 +1,51 @@
+paths:
+  # modify to point to the root of project
+  root: /home/vernice-kah/Documents
+
+model:
+  # location of model
+  path: models/yamnet-tensorflow2-yamnet-v1
+
+audio:
+  sample_rate: 16000
+
+  # null uses the operating system's default microphone.
+  # You may also provide a sounddevice device index or device name.
+  device: null
+
+labels:
+  class_map: yamnet_CPU/yamnet_class_map.csv
+  audio_lookup: yamnet_CPU/config/audio_lookup.yaml
+
+live_inference:
+  window_seconds: 0.96
+  hop_seconds: 0.48
+
+  # Number of YAMNet window outputs averaged for one decision.
+  decision_window_count: 5
+
+  # Number of new window inferences required before another decision.
+  # example:
+  # 5 -> windows 1-5, then 6-10, then 11-15
+  # 1 -> rolling windows 1-5, then 2-6, then 3-7
+  decision_stride: 5
+
+  # Number of classes shown for each decision.
+  top_k: 10
+
+  # Removes much of the extra latency from the first real inference.
+  warmup_runs: 1
+
+  aggregation:
+    P1: max
+    P2: mean
+    P3: mean
+    P4: mean
+
+  priority_thresholds:
+    P1: 0.35
+    P2: 0.50
+    P3: 0.65
+    P4: 1.00
+
+

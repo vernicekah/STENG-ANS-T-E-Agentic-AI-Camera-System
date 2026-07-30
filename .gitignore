@@ -1,2 +1,6 @@
 mera-env/*
 services/npu_handler/models/*
+
+# Python cache
+__pycache__/
+*.py[cod]
