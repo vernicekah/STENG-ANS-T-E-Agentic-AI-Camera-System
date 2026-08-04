@@ -20,6 +20,7 @@ from mera_models.utils import flags_to_dict, get_target, get_device_target, set_
 
 from yoloe import YOLOEEngine
 from xclip_engine import XClipEngine
+from videomae_cpu_engine import VideoMAECpuEngine
 from config_loader import CONFIG
 
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
@@ -40,6 +41,10 @@ VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", _videomae_cfg.get("m
 VIDEOMAE_TARGET = os.environ.get("VIDEOMAE_TARGET", _videomae_cfg.get("target"))
 VIDEOMAE_DEVICE = os.environ.get("VIDEOMAE_DEVICE", _videomae_cfg.get("device"))
 VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", _videomae_cfg.get("classes_path"))
+
+_videomae_cpu_cfg = CONFIG["videomae_cpu"]
+VIDEOMAE_CPU_MODEL_PATH = os.environ.get("VIDEOMAE_CPU_MODEL_PATH", _videomae_cpu_cfg.get("model_path"))
+VIDEOMAE_CPU_CLASSES_PATH = os.environ.get("VIDEOMAE_CPU_CLASSES_PATH", _videomae_cpu_cfg.get("classes_path"))
 
 _yoloe_cfg = CONFIG["yoloe"]
 YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", _yoloe_cfg.get("model_path"))
@@ -85,6 +90,35 @@ class InferenceBackend(ABC):
         if not frames_bgr:
             raise ValueError("empty clip")
         return self.infer(frames_bgr[-1], **kwargs)
+
+
+class FailedEngine(InferenceBackend):
+    """Stand-in for a route whose engine raised during construction (bad
+    model file, missing hardware/driver, etc). Without this, one broken
+    engine takes the whole process down at import time -- before the HTTP
+    server even starts -- and every other (working) route goes with it.
+    """
+
+    def __init__(self, error: Exception):
+        self.error = error
+
+    @property
+    def is_loaded(self) -> bool:
+        return False
+
+    def infer(self, image_bgr: np.ndarray) -> dict:
+        return {"mode": "placeholder", "outputs": {"error": str(self.error)}}
+
+    def infer_clip(self, frames_bgr: list, **kwargs) -> dict:
+        return {"mode": "placeholder", "outputs": {"error": str(self.error)}}
+
+
+def _build_engine(route: str, factory) -> InferenceBackend:
+    try:
+        return factory()
+    except Exception as exc:
+        print(f"[npu_handler] {route} engine failed to load ({exc!r}), running in placeholder mode")
+        return FailedEngine(exc)
 
 
 
@@ -650,27 +684,44 @@ class VideoMAEEngine(InferenceBackend):
 
 
 engines: dict[str, InferenceBackend] = {
-    "/infer/dino": DinoEngine(DINO_MODEL_PATH, target_str=DINO_TARGET, device_str=DINO_DEVICE),
-    "/infer/internvl": InternVLEngine(
-        VISION_MODEL_PATH,
-        EMBED_MODEL_PATH,
-        MLP_MODEL_PATH,
-        LANGUAGE_MODEL_PATH,
-        target=INTERNVL_TARGET,
-        device=INTERNVL_DEVICE,
+    "/infer/dino": _build_engine(
+        "/infer/dino", lambda: DinoEngine(DINO_MODEL_PATH, target_str=DINO_TARGET, device_str=DINO_DEVICE)
     ),
-    "/infer/videomae": VideoMAEEngine(
-        VIDEOMAE_MODEL_PATH,
-        target=VIDEOMAE_TARGET,
-        device=VIDEOMAE_DEVICE,
-        classes_path=VIDEOMAE_CLASSES_PATH,
+    "/infer/internvl": _build_engine(
+        "/infer/internvl",
+        lambda: InternVLEngine(
+            VISION_MODEL_PATH,
+            EMBED_MODEL_PATH,
+            MLP_MODEL_PATH,
+            LANGUAGE_MODEL_PATH,
+            target=INTERNVL_TARGET,
+            device=INTERNVL_DEVICE,
+        ),
     ),
-    "/infer/yoloe": YOLOEEngine(
-        YOLOE_MODEL_PATH,
-        conf=YOLOE_CONF,
-        classes=YOLOE_CLASSES.split(",") if YOLOE_CLASSES else None,
+    "/infer/videomae": _build_engine(
+        "/infer/videomae",
+        lambda: VideoMAEEngine(
+            VIDEOMAE_MODEL_PATH,
+            target=VIDEOMAE_TARGET,
+            device=VIDEOMAE_DEVICE,
+            classes_path=VIDEOMAE_CLASSES_PATH,
+        ),
     ),
-    "/infer/xclip": XClipEngine(XCLIP_MODEL_ID, device=XCLIP_DEVICE, prompts=XCLIP_PROMPTS),
+    "/infer/yoloe": _build_engine(
+        "/infer/yoloe",
+        lambda: YOLOEEngine(
+            YOLOE_MODEL_PATH,
+            conf=YOLOE_CONF,
+            classes=YOLOE_CLASSES.split(",") if YOLOE_CLASSES else None,
+        ),
+    ),
+    "/infer/xclip": _build_engine(
+        "/infer/xclip", lambda: XClipEngine(XCLIP_MODEL_ID, device=XCLIP_DEVICE, prompts=XCLIP_PROMPTS)
+    ),
+    "/infer/videomae_cpu": _build_engine(
+        "/infer/videomae_cpu",
+        lambda: VideoMAECpuEngine(VIDEOMAE_CPU_MODEL_PATH, classes_path=VIDEOMAE_CPU_CLASSES_PATH),
+    ),
 }
 
 

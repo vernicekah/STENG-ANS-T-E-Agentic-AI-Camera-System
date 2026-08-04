@@ -2,11 +2,12 @@ FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1
 
-# cv2 (already installed in the bind-mounted mera-env, see below) still
-# dynamically links against these system libs at runtime.
+# cv2 and mera2.rt (already installed in the bind-mounted mera-env, see
+# below) still dynamically link against these system libs at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
+    libunwind8 \
     && rm -rf /var/lib/apt/lists/*
 
 # mera-env is NOT copied into the image: it's a uv-managed venv whose
@@ -20,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV PATH="/mera-env/bin:${PATH}"
 
 WORKDIR /app
-COPY main.py yoloe.py xclip_engine.py config_loader.py config.cfg ./
+COPY main.py yoloe.py xclip_engine.py videomae_cpu_engine.py config_loader.py config.cfg ./
 
 EXPOSE 8084
 CMD ["python", "main.py"]
