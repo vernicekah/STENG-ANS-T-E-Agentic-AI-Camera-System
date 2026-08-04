@@ -12,6 +12,14 @@ Run against a live npu_handler, e.g.:
     python test_case.py
     python test_case.py --routes yoloe,xclip
     python test_case.py --base-url http://localhost:8084 --video test_case/fight.mp4
+
+Each run's full results are also written as JSON under test_case/results/,
+and --serve starts a small HTTP server (default :8085) over that directory
+so the file can be downloaded/browsed, e.g.:
+    python test_case.py --serve
+    curl -O http://localhost:8085/latest.json
+Note: 8085 is also camera's overlay-stream port in docker-compose.yml --
+if that container is running, pass --serve-port to use a free one instead.
 """
 
 import argparse
@@ -19,12 +27,15 @@ import json
 import os
 import time
 import urllib.request
+from functools import partial
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
 from video_helper import decode_clip_frames, encode_frame_b64, extract_clip_frames_b64
 
 DEFAULT_VIDEO = Path(__file__).parent / "test_case" / "fight.mp4"
 DEFAULT_BASE_URL = os.environ.get("NPU_HANDLER_BASE_URL", "http://localhost:8084")
+RESULTS_DIR = Path(__file__).parent / "test_case" / "results"
 
 
 def post_json(url, payload, timeout=60):
@@ -102,11 +113,48 @@ def check_health(base_url):
         print(f"WARNING: couldn't reach {base_url}/health ({exc}) -- is npu_handler running?\n")
 
 
+def save_results(run):
+    """Write this run's results as JSON to test_case/results/, both a
+    timestamped file (history) and latest.json (stable name to link/download).
+    """
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    dated_path = RESULTS_DIR / f"results_{stamp}.json"
+    latest_path = RESULTS_DIR / "latest.json"
+    body = json.dumps(run, indent=2)
+    dated_path.write_text(body)
+    latest_path.write_text(body)
+    return dated_path
+
+
+def serve_results(port):
+    """Block, serving RESULTS_DIR over HTTP so results files can be
+    downloaded/browsed at http://localhost:<port>/. Ctrl+C to stop.
+    """
+    handler = partial(SimpleHTTPRequestHandler, directory=str(RESULTS_DIR))
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), handler)
+    except OSError as exc:
+        print(f"\nCouldn't bind :{port} ({exc}) -- pass --serve-port to use a free one "
+              f"(8085 collides with camera's overlay-stream port in docker-compose.yml).")
+        return
+    print(f"\nServing {RESULTS_DIR} at http://localhost:{port}/ "
+          f"(e.g. http://localhost:{port}/latest.json) -- Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL, help="npu_handler base URL (env NPU_HANDLER_BASE_URL)")
     ap.add_argument("--video", default=str(DEFAULT_VIDEO), help="Test clip to send")
     ap.add_argument("--routes", default=",".join(TESTS), help="Comma-separated subset of: " + ", ".join(TESTS))
+    ap.add_argument("--serve", action="store_true", help="After running, serve test_case/results/ over HTTP for download")
+    ap.add_argument("--serve-port", type=int, default=8085, help="Port for --serve (default 8085)")
     args = ap.parse_args()
 
     video_path = Path(args.video)
@@ -123,6 +171,7 @@ def main():
 
     routes = [r.strip() for r in args.routes.split(",") if r.strip()]
     results = {}
+    run = {"video": str(video_path), "base_url": args.base_url, "started_at": time.time(), "routes": {}}
     for route in routes:
         test_fn = TESTS.get(route)
         if test_fn is None:
@@ -130,13 +179,24 @@ def main():
             continue
         try:
             body, wall_ms = test_fn(args.base_url, frame_b64, frames_b64)
-            results[route] = summarize(route, body, wall_ms)
+            passed = summarize(route, body, wall_ms)
+            results[route] = passed
+            run["routes"][route] = {"passed": passed, "wall_ms": wall_ms, "response": body}
         except Exception as exc:
             print(f"[FAIL] {route:12s} request error: {exc}")
             results[route] = False
+            run["routes"][route] = {"passed": False, "error": str(exc)}
 
     passed = sum(results.values())
+    run["passed"] = passed
+    run["total"] = len(results)
     print(f"\n{passed}/{len(results)} routes returned a real (non-placeholder) result.")
+
+    saved_path = save_results(run)
+    print(f"Results written to {saved_path}")
+
+    if args.serve:
+        serve_results(args.serve_port)
 
 
 if __name__ == "__main__":
