@@ -13,11 +13,14 @@ import onnxruntime as ort
 
 from PIL import Image
 from tokenizers import Tokenizer
+from transformers import VideoMAEImageProcessor
 
 import mera
 from mera_models.utils import flags_to_dict, get_target, get_device_target, set_seeds
 
 from yoloe import YOLOEEngine
+from xclip_engine import XClipEngine
+from config_loader import CONFIG
 
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
 MODEL_PATH = os.environ.get("MODEL_PATH", "/app/models/model.onnx")
@@ -32,14 +35,23 @@ LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", "/app/models/internv
 INTERNVL_TARGET = os.environ.get("INTERNVL_TARGET", "ip")
 INTERNVL_DEVICE = os.environ.get("INTERNVL_DEVICE", "sakura2")
 
-VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", "/app/models/videomae")
-VIDEOMAE_TARGET = os.environ.get("VIDEOMAE_TARGET", "ip")
-VIDEOMAE_DEVICE = os.environ.get("VIDEOMAE_DEVICE", "sakura2")
-VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", "/app/models/videomae/classes.txt")
+_videomae_cfg = CONFIG["videomae"]
+VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", _videomae_cfg.get("model_path"))
+VIDEOMAE_TARGET = os.environ.get("VIDEOMAE_TARGET", _videomae_cfg.get("target"))
+VIDEOMAE_DEVICE = os.environ.get("VIDEOMAE_DEVICE", _videomae_cfg.get("device"))
+VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", _videomae_cfg.get("classes_path"))
 
-YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", "/app/models/yoloe-v8s-seg.pt")
-YOLOE_CONF = float(os.environ.get("YOLOE_CONF", "0.25"))
-YOLOE_CLASSES = os.environ.get("YOLOE_CLASSES")  # comma-separated; falls back to yoloe.DEFAULT_CLASSES if unset
+_yoloe_cfg = CONFIG["yoloe"]
+YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", _yoloe_cfg.get("model_path"))
+YOLOE_CONF = float(os.environ.get("YOLOE_CONF", _yoloe_cfg.get("conf")))
+# comma-separated; falls back to yoloe.DEFAULT_CLASSES if unset in both env and config
+YOLOE_CLASSES = os.environ.get("YOLOE_CLASSES", _yoloe_cfg.get("classes", fallback=""))
+
+_xclip_cfg = CONFIG["xclip"]
+XCLIP_MODEL_ID = os.environ.get("XCLIP_MODEL_ID", _xclip_cfg.get("model_id"))
+XCLIP_DEVICE = os.environ.get("XCLIP_DEVICE", _xclip_cfg.get("device"))
+# label -> prompt; falls back to xclip_engine.DEFAULT_PROMPTS if the section is absent/empty
+XCLIP_PROMPTS = dict(CONFIG["xclip.prompts"]) if CONFIG.has_section("xclip.prompts") and CONFIG["xclip.prompts"] else None
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -521,17 +533,33 @@ class InternVLEngine(InferenceBackend):
 
         return {"mode": "internvl", "outputs": {"text": decoded_text, "prompt": text}}
 class VideoMAEEngine(InferenceBackend):
-    """Run a MERA-deployed VideoMAE action-recognition model on the NPU.
+    """VideoMAE action-recognition, fully deployed to the NPU as one MERA
+    graph, via a Conv3d -> Conv2d patch-embedding rewrite.
+
+    An earlier two-stage CPU+NPU split (patch embedding on CPU, transformer +
+    classifier on NPU) worked around a MERA compiler bug where the patch
+    embedding's Conv2D -> Reshape/Transpose chain got fused into a flat
+    permutation that computed the wrong element ordering. The Conv2d rewrite
+    here sidesteps that bug differently: the non-overlapping Conv3d tubelet
+    embedding is algebraically identical to one Conv2d per consecutive
+    frame-pair (rewritten at export time, see the model vendor's
+    VideoMAE_SAKURA export script), which removes every rank-5 tensor from
+    the graph and avoids the buggy fusion, so MERA compiles the whole model
+    -- patch embedding included -- correctly in a single deployment. Exported
+    at opset 14 (not 17) so LayerNorm stays in its decomposed form, which the
+    MERA matcher fuses onto the accelerator instead of leaving on CPU.
 
     VideoMAE classifies a short clip, not a single frame, so real inference
     only happens via infer_clip(). Frames are uniformly sampled down to
     NUM_FRAMES if the caller sends a longer clip.
     """
 
-    NUM_FRAMES = 16
-    FRAME_SIZE = 224
-    VIDEOMAE_MEAN = [0.485, 0.456, 0.406]
-    VIDEOMAE_STD = [0.229, 0.224, 0.225]
+    NUM_FRAMES = 8
+    IMAGE_SIZE = 224
+    # HF model id used only to load the matching image processor (resize/crop/
+    # normalize) -- the classification weights come from the MERA deployment,
+    # not from this checkpoint.
+    PREPROCESSOR_MODEL_ID = "MCG-NJU/videomae-base-finetuned-kinetics"
 
     def __init__(
         self,
@@ -542,19 +570,21 @@ class VideoMAEEngine(InferenceBackend):
         classes_path: str | None = None,
     ):
         self.classes = self._load_classes(classes_path)
-        self.runner = None
+        self._runner = None
+        self._processor = None
 
         resolved = Path(model_path)
         if resolved.exists():
             deployment = mera.load_mera_deployment(resolved, target=get_target(target))
-            self.runner = deployment.get_runner(device_target=get_device_target(device), device_ids=device_ids)
-            print(f"[npu_handler] loaded videomae model from {resolved} classes={len(self.classes)}")
+            self._runner = deployment.get_runner(device_target=get_device_target(device), device_ids=device_ids)
+            self._processor = VideoMAEImageProcessor.from_pretrained(self.PREPROCESSOR_MODEL_ID)
+            print(f"[npu_handler] loaded videomae model from {resolved} classes={self.classes}")
         else:
             print(f"[npu_handler] no videomae model at {resolved}, running in placeholder mode")
 
     @property
     def is_loaded(self) -> bool:
-        return self.runner is not None
+        return self._runner is not None
 
     @staticmethod
     def _load_classes(classes_path: str | None) -> list:
@@ -570,21 +600,11 @@ class VideoMAEEngine(InferenceBackend):
         indices = np.linspace(0, len(frames_bgr) - 1, cls.NUM_FRAMES).round().astype(int)
         return [frames_bgr[i] for i in indices]
 
-    @classmethod
-    def _preprocess(cls, frames_bgr: list) -> np.ndarray:
-        mean = np.array(cls.VIDEOMAE_MEAN, dtype=np.float32)
-        std = np.array(cls.VIDEOMAE_STD, dtype=np.float32)
-
-        resized = []
-        for frame_bgr in frames_bgr:
-            rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            rgb = cv2.resize(rgb, (cls.FRAME_SIZE, cls.FRAME_SIZE))
-            resized.append(rgb.astype(np.float32) / 255.0)
-
-        clip = np.stack(resized)  # (T, H, W, C)
-        clip = (clip - mean) / std
-        clip = clip.transpose(0, 3, 1, 2)  # (T, C, H, W)
-        return np.expand_dims(clip, axis=0).astype(np.float32)  # (1, T, C, H, W)
+    def _preprocess(self, frames_bgr: list) -> np.ndarray:
+        rgb = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames_bgr]
+        inputs = self._processor(rgb, return_tensors="np")
+        pixel_values = inputs["pixel_values"].astype(np.float32)  # (1, T, 3, H, W)
+        return pixel_values.reshape(1, self.NUM_FRAMES * 3, self.IMAGE_SIZE, self.IMAGE_SIZE)
 
     def infer(self, image_bgr: np.ndarray) -> dict:
         raise NotImplementedError(
@@ -595,7 +615,7 @@ class VideoMAEEngine(InferenceBackend):
         if not frames_bgr:
             raise ValueError("empty clip")
 
-        if self.runner is None:
+        if not self.is_loaded:
             mean_bgr = frames_bgr[-1].mean(axis=(0, 1)).tolist()
             h, w = frames_bgr[-1].shape[:2]
             return {
@@ -610,8 +630,8 @@ class VideoMAEEngine(InferenceBackend):
             }
 
         sampled = self._sample_frames(frames_bgr)
-        clip = self._preprocess(sampled)
-        logits = self.runner.set_input(clip).run().get_outputs()[0]  # (1, num_classes)
+        pixel_values = self._preprocess(sampled)
+        logits = self._runner.set_input(pixel_values).run().get_outputs()[0]  # (1, num_classes)
 
         exp_logits = np.exp(logits - np.max(logits, axis=-1, keepdims=True))[0]
         probs = exp_logits / np.sum(exp_logits)
@@ -650,6 +670,7 @@ engines: dict[str, InferenceBackend] = {
         conf=YOLOE_CONF,
         classes=YOLOE_CLASSES.split(",") if YOLOE_CLASSES else None,
     ),
+    "/infer/xclip": XClipEngine(XCLIP_MODEL_ID, device=XCLIP_DEVICE, prompts=XCLIP_PROMPTS),
 }
 
 
@@ -734,7 +755,7 @@ def main():
     server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
-        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae)"
+        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, POST /infer/yoloe, POST /infer/xclip)"
     )
     server.serve_forever()
 

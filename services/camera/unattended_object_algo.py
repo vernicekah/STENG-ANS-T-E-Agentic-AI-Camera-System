@@ -23,6 +23,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from siglip_verifier import SiglipVerifier
+
 
 @dataclass
 class DetectorConfig:
@@ -73,13 +75,19 @@ class TrackedContour:
     static_streak: int = 0
     confirmed: bool = False
     suspicious_state: Optional[str] = None  # None | "suspicious" | "non_suspicious"
+    # None until confirmed once; then the CLIP verifier's accept/reject for
+    # this object, cached so we don't re-run CLIP every subsequent frame
+    siglip_verified: Optional[bool] = None
 
 
 class UnattendedObjectDetector:
     """Implements Algorithm 1 from the paper, frame by frame."""
 
-    def __init__(self, config: DetectorConfig = None):
+    def __init__(self, config: DetectorConfig = None, verifier: Optional[SiglipVerifier] = None):
         self.cfg = config or DetectorConfig()
+        # optional second-pass CLIP check on newly-confirmed alerts, to
+        # reject ones that don't actually look like a left-behind object
+        self.verifier = verifier
         self.bg_gray: Optional[np.ndarray] = None
         self.frame_idx = 0
         self.last_mask: Optional[np.ndarray] = None
@@ -212,7 +220,18 @@ class UnattendedObjectDetector:
                 if tracked.static_streak >= self.cfg.confirm_frames:
                     if tracked.suspicious_state == "non_suspicious":
                         continue  # user already cleared this -> treat as background
-                    tracked.confirmed = True
+
+                    if not tracked.confirmed:
+                        tracked.confirmed = True
+                        if self.verifier is not None:
+                            result = self.verifier.classify(frame_bgr, bbox)
+                            tracked.siglip_verified = result["accepted"]
+                        else:
+                            tracked.siglip_verified = True
+
+                    if not tracked.siglip_verified:
+                        continue  # CLIP thinks this isn't really a left-behind object
+
                     x, y, w, h = bbox
                     cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 0, 255), 2)
                     cv2.putText(annotated, "unattended object", (x, max(y - 10, 15)),

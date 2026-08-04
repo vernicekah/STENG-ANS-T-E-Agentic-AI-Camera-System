@@ -11,22 +11,25 @@ import cv2
 import numpy as np
 
 from unattended_object_algo import UnattendedObjectDetector, DetectorConfig
+from siglip_verifier import SiglipVerifier, SiglipVerifierConfig
 from config_loader import CONFIG
 
-CAPTURE_INTERVAL_SEC = float(os.environ.get("CAPTURE_INTERVAL_SEC", "1"))
-CAMERA_DEVICE = os.environ.get("CAMERA_DEVICE", "/dev/video0")
-SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8081"))
-OVERLAY_STREAM_PORT = int(os.environ.get("OVERLAY_STREAM_PORT", "8085"))
-EVENT_HANDLER_URL = os.environ.get("EVENT_HANDLER_URL", "http://event_handler:8082/frames")
-EVENT_HANDLER_CLIPS_URL = os.environ.get("EVENT_HANDLER_CLIPS_URL", "http://event_handler:8082/clips")
-NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", "http://npu_handler:8084/infer/dino")
-NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", "http://npu_handler:8084/infer/videomae")
-CLIPS_DIR = os.environ.get("CLIPS_DIR", "/app/clips")
-OVERLAY_CLIPS_DIR = os.environ.get("OVERLAY_CLIPS_DIR", "/app/overlay_clips")
-CLIP_FPS = float(os.environ.get("CLIP_FPS", "10"))
-CLIP_DURATION_SEC = float(os.environ.get("CLIP_DURATION_SEC", "5"))
-CAPTURE_DELAY_SEC = float(os.environ.get("CAPTURE_DELAY_SEC", "0"))
-CLIP_RETENTION_DAYS = float(os.environ.get("CLIP_RETENTION_DAYS", "7"))
+_cam_cfg = CONFIG["camera"]
+
+CAPTURE_INTERVAL_SEC = float(os.environ.get("CAPTURE_INTERVAL_SEC", _cam_cfg.get("capture_interval_sec")))
+CAMERA_DEVICE = os.environ.get("CAMERA_DEVICE", _cam_cfg.get("camera_device"))
+SERVICE_PORT = int(os.environ.get("SERVICE_PORT", _cam_cfg.get("service_port")))
+OVERLAY_STREAM_PORT = int(os.environ.get("OVERLAY_STREAM_PORT", _cam_cfg.get("overlay_stream_port")))
+EVENT_HANDLER_URL = os.environ.get("EVENT_HANDLER_URL", _cam_cfg.get("event_handler_url"))
+EVENT_HANDLER_CLIPS_URL = os.environ.get("EVENT_HANDLER_CLIPS_URL", _cam_cfg.get("event_handler_clips_url"))
+NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", _cam_cfg.get("npu_handler_url"))
+NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", _cam_cfg.get("npu_videomae_url"))
+CLIPS_DIR = os.environ.get("CLIPS_DIR", _cam_cfg.get("clips_dir"))
+OVERLAY_CLIPS_DIR = os.environ.get("OVERLAY_CLIPS_DIR", _cam_cfg.get("overlay_clips_dir"))
+CLIP_FPS = float(os.environ.get("CLIP_FPS", _cam_cfg.get("clip_fps")))
+CLIP_DURATION_SEC = float(os.environ.get("CLIP_DURATION_SEC", _cam_cfg.get("clip_duration_sec")))
+CAPTURE_DELAY_SEC = float(os.environ.get("CAPTURE_DELAY_SEC", _cam_cfg.get("capture_delay_sec")))
+CLIP_RETENTION_DAYS = float(os.environ.get("CLIP_RETENTION_DAYS", _cam_cfg.get("clip_retention_days")))
 WARMUP_FRAMES = 5
 
 _state_lock = threading.Lock()
@@ -39,6 +42,16 @@ _latest_overlay_lock = threading.Lock()
 _latest_overlay_clip_path = None
 
 _det_cfg = CONFIG["detector"]
+_clip_cfg = CONFIG["clip_verifier"]
+_verifier = None
+if _clip_cfg.getboolean("enabled"):
+    _verifier = SiglipVerifier(SiglipVerifierConfig(
+        device=_clip_cfg.get("device"),
+        model_name=_clip_cfg.get("model_name"),
+        context_padding=_clip_cfg.getint("context_padding"),
+        accept_threshold=_clip_cfg.getfloat("accept_threshold"),
+    ))
+
 _unattended_detector = UnattendedObjectDetector(DetectorConfig(
     kernel_size=_det_cfg.getint("kernel_size"),
     morph_iterations=_det_cfg.getint("morph_iterations"),
@@ -54,7 +67,7 @@ _unattended_detector = UnattendedObjectDetector(DetectorConfig(
     border_margin=_det_cfg.getint("border_margin"),
     max_aspect_ratio=_det_cfg.getfloat("max_aspect_ratio"),
     edge_close_kernel_size=_det_cfg.getint("edge_close_kernel_size"),
-))
+), verifier=_verifier)
 
 
 def set_status(status: str, **detail):

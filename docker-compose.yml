@@ -95,8 +95,16 @@ services:
       - SERVICE_PORT=8084
       - MODEL_PATH=/app/models/model.onnx
       - DINO_MODEL_PATH=/app/models/dino.onnx
-      - VIDEOMAE_MODEL_PATH=/app/models/videomae
+      - VIDEOMAE_MODEL_PATH=/app/models/videomae/deploy_videomae_5class_conv2d
       - VIDEOMAE_CLASSES_PATH=/app/models/videomae/classes.txt
+      # xclip_engine.py's XClipEngine (and VideoMAEEngine's image processor)
+      # load via HF's from_pretrained -- point the hub cache at the
+      # bind-mounted, pre-populated ./models dir (models--<org>--<name>/
+      # snapshots, dropped in directly) and force offline mode so a flaky
+      # connection to the Hub can't stall server startup the way an actual
+      # first-run download did.
+      - HF_HUB_CACHE=/app/models
+      - HF_HUB_OFFLINE=1
       - YOLOE_MODEL_PATH=/app/models/yoloe-v8s-seg.pt
     restart: unless-stopped
 
