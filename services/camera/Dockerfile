@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py unattended_object_algo.py config_loader.py config.cfg ./
+COPY main.py unattended_object_algo.py siglip_verifier.py config_loader.py config.cfg ./
 
 EXPOSE 8081 8085
 CMD ["python", "main.py"]

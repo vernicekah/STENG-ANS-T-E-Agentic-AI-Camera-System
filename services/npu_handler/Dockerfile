@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV PATH="/mera-env/bin:${PATH}"
 
 WORKDIR /app
-COPY main.py yoloe.py xclip_engine.py videomae_cpu_engine.py config_loader.py config.cfg ./
+COPY main.py yoloe.py xclip_engine.py videomae_engine.py config_loader.py config.cfg ./
 
 EXPOSE 8084
 CMD ["python", "main.py"]

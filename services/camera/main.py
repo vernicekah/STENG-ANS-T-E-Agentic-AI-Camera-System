@@ -5,6 +5,8 @@ import shutil
 import threading
 import time
 import urllib.request
+import uuid
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
@@ -30,6 +32,10 @@ CLIP_FPS = float(os.environ.get("CLIP_FPS", _cam_cfg.get("clip_fps")))
 CLIP_DURATION_SEC = float(os.environ.get("CLIP_DURATION_SEC", _cam_cfg.get("clip_duration_sec")))
 CAPTURE_DELAY_SEC = float(os.environ.get("CAPTURE_DELAY_SEC", _cam_cfg.get("capture_delay_sec")))
 CLIP_RETENTION_DAYS = float(os.environ.get("CLIP_RETENTION_DAYS", _cam_cfg.get("clip_retention_days")))
+CAMERA_ID = os.environ.get("CAMERA_ID", "Camera02")
+UPLOAD_TO_DASHBOARD = os.environ.get("UPLOAD_TO_DASHBOARD", "true").lower() in {"1", "true", "yes", "on"}
+DASHBOARD_API_BASE_URL = os.environ.get("DASHBOARD_API_BASE_URL", "http://192.168.0.100/api").rstrip("/")
+CAMERA_API_KEY = os.environ.get("CAMERA_API_KEY", "")
 WARMUP_FRAMES = 5
 
 _state_lock = threading.Lock()
@@ -42,7 +48,7 @@ _latest_overlay_lock = threading.Lock()
 _latest_overlay_clip_path = None
 
 _det_cfg = CONFIG["detector"]
-_clip_cfg = CONFIG["clip_verifier"]
+_clip_cfg = CONFIG["siglip_verifier"]
 _verifier = None
 if _clip_cfg.getboolean("enabled"):
     _verifier = SiglipVerifier(SiglipVerifierConfig(
@@ -185,12 +191,64 @@ def send_frame_to_event_handler(frame, timeout=5):
 
 
 def send_clip_to_event_handler(clip_path, timeout=10):
-    """POST a saved mp4 clip (as produced by save_clips) to event_handler,
-    which republishes it to Kafka's clips topic.
-    """
+    """POST a saved MP4 clip to the local event_handler service."""
     with open(clip_path, "rb") as f:
         clip_b64 = base64.b64encode(f.read()).decode("ascii")
-    return _post_json(EVENT_HANDLER_CLIPS_URL, {"clip_b64": clip_b64}, timeout=timeout)
+    return _post_json(
+        EVENT_HANDLER_CLIPS_URL,
+        {"clip_b64": clip_b64, "camera_id": CAMERA_ID},
+        timeout=timeout,
+    )
+
+
+def upload_clip_to_dashboard(clip_path, event_id, recorded_at, timeout=30):
+    """Upload an MP4 clip directly to the dashboard's GridFS ingest endpoint."""
+    if not UPLOAD_TO_DASHBOARD:
+        return {"status": "disabled"}
+    if not CAMERA_API_KEY or CAMERA_API_KEY.startswith("REPLACE_WITH"):
+        raise RuntimeError(
+            "CAMERA_API_KEY is not configured. It must match "
+            "CAMERA_INGEST_API_KEY on the dashboard computer."
+        )
+
+    boundary = f"----AgenticCameraBoundary{uuid.uuid4().hex}"
+    filename = os.path.basename(clip_path)
+    with open(clip_path, "rb") as f:
+        clip_bytes = f.read()
+
+    fields = {
+        "camera_id": CAMERA_ID,
+        "event_id": event_id,
+        "recorded_at": recorded_at,
+        "duration_seconds": str(CLIP_DURATION_SEC),
+    }
+    body = bytearray()
+    for name, value in fields.items():
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        body.extend(str(value).encode())
+        body.extend(b"\r\n")
+
+    body.extend(f"--{boundary}\r\n".encode())
+    body.extend(
+        f'Content-Disposition: form-data; name="clip"; filename="{filename}"\r\n'.encode()
+    )
+    body.extend(b"Content-Type: video/mp4\r\n\r\n")
+    body.extend(clip_bytes)
+    body.extend(b"\r\n")
+    body.extend(f"--{boundary}--\r\n".encode())
+
+    request = urllib.request.Request(
+        f"{DASHBOARD_API_BASE_URL}/ingest/clips",
+        data=bytes(body),
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "X-Camera-Key": CAMERA_API_KEY,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
 
 
 def send_image_to_npu(image, timeout=5):
@@ -366,7 +424,20 @@ def capture_loop(cap):
                 time.sleep(CAPTURE_INTERVAL_SEC)
 
             path = save_clips(frames, prefix="clip")
+            event_id = f"{CAMERA_ID}-{int(time.time() * 1000)}"
+            recorded_at = datetime.now(timezone.utc).isoformat()
+
             send_clip_to_event_handler(path)
+            try:
+                upload_result = upload_clip_to_dashboard(
+                    path,
+                    event_id=event_id,
+                    recorded_at=recorded_at,
+                )
+                print(f"[camera] dashboard upload: {upload_result.get('status')}")
+            except Exception as upload_exc:
+                print(f"[camera] dashboard upload failed: {upload_exc}")
+
             clips_saved += 1
             set_status("running", clips_saved=clips_saved, last_clip=path, last_capture_at=time.time())
             print(f"[camera] saved {CLIP_DURATION_SEC}s clip to {path}")

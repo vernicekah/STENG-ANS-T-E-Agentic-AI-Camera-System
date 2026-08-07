@@ -10,14 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from kafka import KafkaProducer
 
-from video_helper import classify_clip, extract_clip_frames_b64
+from video_helper import extract_clip_frames_b64
 from config_loader import CONFIG
-
-# TODO: load a real CLIP model/processor and set CLIP_DEVICE accordingly so
-# classify_clip() in determine_event_type() can actually run.
-CLIP_MODEL = None
-CLIP_PROCESSOR = None
-CLIP_DEVICE = None
 
 CAMERA_TOPIC = os.environ.get("CAMERA_TOPIC", CONFIG.get("kafka", "camera_topic"))
 CLIPS_TOPIC = os.environ.get("CLIPS_TOPIC", CONFIG.get("kafka", "clips_topic"))
@@ -25,6 +19,10 @@ EVENTS_TOPIC = os.environ.get("EVENTS_TOPIC", CONFIG.get("kafka", "events_topic"
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", CONFIG.get("kafka", "bootstrap_servers"))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", CONFIG.get("server", "service_port")))
 NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_url"))
+# videomae/xclip only make sense for clips (both need >= 8 frames), so
+# npu_worker only calls these for kind == "clip", never for single frames.
+NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", CONFIG.get("npu", "videomae_url"))
+NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
 
@@ -155,13 +153,19 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def send_to_npu(data, kind="frame"):
-    """Send data to the NPU_handler/dino via http.
+def send_to_npu(data, kind="frame", url=None, engine="yoloe"):
+    """POST data to one of npu_handler's /infer/* routes.
 
-    Single frames go through the image_b64 field (DinoEngine.infer); clips
-    are decoded into their constituent frames and sent via frames_b64 so
-    npu_handler dispatches to DinoEngine.infer_clip instead.
+    Single frames go through the image_b64 field; clips are decoded into
+    their constituent frames and sent via frames_b64 so npu_handler
+    dispatches to the engine's infer_clip() instead of infer().
+
+    `url` defaults to NPU_HANDLER_URL (yoloe, the route the live camera
+    pipeline has always called); pass NPU_VIDEOMAE_URL/NPU_XCLIP_URL to hit
+    those engines instead -- both require frames_b64, so only call them with
+    kind="clip".
     """
+    url = url or NPU_HANDLER_URL
     try:
         if kind == "clip":
             body = {"frames_b64": extract_clip_frames_b64(data)}
@@ -169,21 +173,24 @@ def send_to_npu(data, kind="frame"):
             body = {"image_b64": base64.b64encode(data).decode("ascii")}
 
         payload = json.dumps(body).encode("utf-8")
-        publish_activity("out", target="npu_handler", kind=kind, bytes=len(payload))
+        publish_activity("out", target="npu_handler", engine=engine, kind=kind, bytes=len(payload))
         request = urllib.request.Request(
-            NPU_HANDLER_URL,
+            url,
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=NPU_REQUEST_TIMEOUT) as response:
             result = json.loads(response.read())
-            publish_activity("in", source="npu_handler", kind=kind, mode=result.get("mode"), latency_ms=result.get("latency_ms"))
+            publish_activity(
+                "in", source="npu_handler", engine=engine, kind=kind,
+                mode=result.get("mode"), latency_ms=result.get("latency_ms"),
+            )
             return result
     except Exception as exc:
-        set_status("degraded", reason=f"Failed to send to NPU: {exc}")
-        publish_activity("in", source="npu_handler", kind=kind, error=str(exc))
-        print(f"[event_handler] Failed to send to NPU: {exc}")
+        set_status("degraded", reason=f"Failed to send to NPU ({engine}): {exc}")
+        publish_activity("in", source="npu_handler", engine=engine, kind=kind, error=str(exc))
+        print(f"[event_handler] Failed to send to NPU ({engine}): {exc}")
 
 
 
@@ -208,15 +215,29 @@ def send_overlay_clip_to_camera(frames_b64, timeout=10):
 
 _shutdown_event = threading.Event()
 
-def determine_event_type(kind, data, npu_result):
-    """Determine the event type based on the NPU result.
+def determine_event_type(kind, videomae_result, xclip_result):
+    """Determine the event type for a clip from the two action-recognition
+    engines' results. videomae is the fine-tuned classifier (closed 5-class
+    vocabulary matching this project's threat prompts) so it wins when it
+    loaded a real model; xclip (zero-shot, no training needed to add/change
+    classes) is the fallback when videomae is unavailable.
 
-    For clips, this additionally runs local CLIP-based classification
-    (clip_helper.classify_clip) against BASELINE_PROMPTS, since npu_result
-    only carries per-frame DINO features, not a CLIP-comparable embedding.
+    Only clips carry enough frames for either engine; single frames return
+    None.
     """
-    if kind == "clip" and CLIP_MODEL is not None:
-        return classify_clip(data, CLIP_MODEL, CLIP_PROCESSOR, CLIP_DEVICE)
+    if kind != "clip":
+        return None
+
+    if videomae_result and videomae_result.get("mode") == "videomae":
+        predictions = videomae_result.get("outputs", {}).get("predictions") or []
+        if predictions:
+            return predictions[0]["label"]
+
+    if xclip_result and xclip_result.get("mode") == "xclip":
+        label = xclip_result.get("outputs", {}).get("label")
+        if label:
+            return label
+
     return None
 
 
@@ -241,9 +262,23 @@ def npu_worker():
                 if overlay_frames:
                     send_overlay_clip_to_camera(overlay_frames)
                     publish_activity("out", target="camera", kind=kind, frames=len(overlay_frames))
-            event_type = determine_event_type(kind, data, result)
-            if event_type is not None:
-                publish_activity("out", target="events", kind=kind, event_type=event_type)
+
+        videomae_result = xclip_result = None
+        if kind == "clip":
+            videomae_result = send_to_npu(data, kind=kind, url=NPU_VIDEOMAE_URL, engine="videomae")
+            if videomae_result is not None:
+                print(f"[event_handler] videomae result: mode={videomae_result.get('mode')} "
+                      f"predictions={videomae_result.get('outputs', {}).get('predictions')}")
+
+            xclip_result = send_to_npu(data, kind=kind, url=NPU_XCLIP_URL, engine="xclip")
+            if xclip_result is not None:
+                print(f"[event_handler] xclip result: mode={xclip_result.get('mode')} "
+                      f"label={xclip_result.get('outputs', {}).get('label')}")
+
+        event_type = determine_event_type(kind, videomae_result, xclip_result)
+        if event_type is not None:
+            publish_activity("out", target="events", kind=kind, event_type=event_type)
+            print(f"[event_handler] event_type={event_type}")
 def main():
     Handler.producer = KafkaProducer(bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS)
     set_status("running")

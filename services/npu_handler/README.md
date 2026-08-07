@@ -1,10 +1,11 @@
 # npu_handler
 
-HTTP service that runs vision/vision-language models (DINO, InternVL,
-VideoMAE, YOLOE, X-CLIP) on Sakura2 NPU hardware via MERA, falling back to
-plain ONNX Runtime, CPU (X-CLIP/YOLOE), or a placeholder response when a
-model isn't mounted. One process serves health checks and all inference
-routes on a single port (`SERVICE_PORT`, default `8084`).
+HTTP service that runs vision/vision-language models (DINO, InternVL, YOLOE,
+X-CLIP) on Sakura2 NPU hardware via MERA, VideoMAE on CPU via ONNX Runtime
+(see below for why), falling back to plain ONNX Runtime, CPU (X-CLIP/YOLOE),
+or a placeholder response when a model isn't mounted. One process serves
+health checks and all inference routes on a single port (`SERVICE_PORT`,
+default `8084`).
 
 ## Running it
 
@@ -42,9 +43,8 @@ Set via environment variables:
 | `DINO_TARGET` / `DINO_DEVICE` | `ip` / `sakura2` | MERA target/device for DINO |
 | `VISION_MODEL_PATH`, `EMBED_MODEL_PATH`, `MLP_MODEL_PATH`, `LANGUAGE_MODEL_PATH` | `/app/models/internvl/...` | InternVL's four sub-models |
 | `INTERNVL_TARGET` / `INTERNVL_DEVICE` | `ip` / `sakura2` | MERA target/device for InternVL |
-| `VIDEOMAE_MODEL_PATH` | from `config.cfg` | MERA deployment dir (whole model, single stage) |
-| `VIDEOMAE_CLASSES_PATH` | from `config.cfg` | Newline-separated class labels |
-| `VIDEOMAE_TARGET` / `VIDEOMAE_DEVICE` | from `config.cfg` | MERA target/device for VideoMAE |
+| `VIDEOMAE_MODEL_PATH` | from `config.cfg` | ONNX model file, runs on CPU |
+| `VIDEOMAE_CLASSES_PATH` | from `config.cfg` | Class labels (`.json` id→label or newline-separated) |
 | `YOLOE_MODEL_PATH` | from `config.cfg` | YOLOE checkpoint (`.pt`) |
 | `YOLOE_CONF` | from `config.cfg` | Minimum detection confidence |
 | `YOLOE_CLASSES` | from `config.cfg` | Comma-separated open-vocabulary class prompts |
@@ -65,24 +65,21 @@ failing to start. X-CLIP has no local model file to check for placeholder
 mode — it downloads from the HuggingFace Hub, so it falls back to placeholder
 only if that download/load fails (e.g. no network on first run).
 
-### VideoMAE's Conv3d→Conv2d patch-embedding rewrite
+### Why VideoMAE runs on CPU, not the NPU
 
-MERA's Sakura II compiler miscompiles VideoMAE's tubelet patch embedding
-when it's a `Conv3d` (or a `Conv2d` followed by the usual `Reshape`/
-`Transpose` chain): the sequence gets fused into a flat permutation that
-computes the wrong element ordering, which silently drops a ~68% top-1 model
-to ~4% if deployed as-is. Since the tubelet embedding is a non-overlapping
-`Conv3d` (kernel == stride), it's algebraically identical to one `Conv2d`
-per consecutive frame-pair — rewriting it that way at export time removes
-every rank-5 tensor and avoids the buggy fusion, so the whole model (patch
-embedding included) compiles correctly as a single MERA deployment
-(`VIDEOMAE_MODEL_PATH`), restoring ~70%+ top-1. The export also uses ONNX
-opset 14 (not 17) so `LayerNorm` stays in its decomposed form, which the
-MERA matcher fuses onto the accelerator instead of leaving on CPU. The
-bundled model is fine-tuned on 5 classes: `fall`, `fight`, `run`, `shoot`,
-`throw` — a superset of `event_handler`'s existing
-`[clip_classifier.prompts]` (`shoot`/`fall`/`run`/`fight`), and the same
-vocabulary the `/infer/xclip` route's default prompts use.
+VideoMAE's tubelet patch embedding is a `Conv3d` over `(frames, channels, H,
+W)` — a rank-5 input tensor. MERA's Sakura II compiler only handles 4D
+tensors; feeding it this model crashes the compiler frontend outright
+(`Could not find layout value H in layout abcde`), not a subtler accuracy
+bug. A `Conv3d`→`Conv2d` patch-embedding rewrite (splitting the tubelet into
+per-frame-pair `Conv2d`s, which removes the rank-5 tensor) is the documented
+fix for deploying VideoMAE-style models to this hardware, but isn't applied
+here — `VIDEOMAE_MODEL_PATH` ("videomaeV2") is exported as-is and just runs
+on CPU via ONNX Runtime, where the rank-5 input is a non-issue. The bundled
+model is fine-tuned on 5 classes: `fall`, `fight`, `run`, `shoot`, `throw` —
+a superset of `event_handler`'s existing `[clip_classifier.prompts]`
+(`shoot`/`fall`/`run`/`fight`), and the same vocabulary the `/infer/xclip`
+route's default prompts use.
 
 ## API
 
@@ -146,8 +143,8 @@ Response:
 
 ### `POST /infer/videomae`
 
-Clip-based action recognition (fall/fight/run/shoot/throw by default, see
-[VideoMAE's Conv3d→Conv2d patch-embedding rewrite](#videomaes-conv3dconv2d-patch-embedding-rewrite)).
+Clip-based action recognition (fall/fight/run/shoot/throw by default, runs
+on CPU — see [why VideoMAE runs on CPU, not the NPU](#why-videomae-runs-on-cpu-not-the-npu)).
 **Requires** `frames_b64` (a list of at least `NUM_FRAMES` = 8 base64
 frames); sending `image_b64` instead raises an error, since VideoMAE can't
 classify a single frame.

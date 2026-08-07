@@ -68,7 +68,10 @@ class SiglipVerifier:
             return_tensors="pt",
         ).to(self.cfg.device)
         with torch.no_grad():
-            text_features = self.model.get_text_features(**text_inputs).pooler_output
+            # get_text_features() already returns the pooled embedding tensor
+            # directly (unlike calling .text_model(...) for the raw model
+            # output, which would wrap it in an object with .pooler_output)
+            text_features = self.model.get_text_features(**text_inputs)
             self.text_features = text_features / text_features.norm(p=2, dim=-1, keepdim=True)
 
     def _crop(self, frame_bgr: np.ndarray, bbox: tuple) -> np.ndarray:
@@ -96,7 +99,7 @@ class SiglipVerifier:
         ).to(self.cfg.device)
 
         with torch.no_grad():
-            image_features = self.model.get_image_features(**image_inputs).pooler_output
+            image_features = self.model.get_image_features(**image_inputs)
             image_features = image_features / image_features.norm(p=2, dim=-1, keepdim=True)
 
             logit_scale = self.model.logit_scale.to(image_features.device)

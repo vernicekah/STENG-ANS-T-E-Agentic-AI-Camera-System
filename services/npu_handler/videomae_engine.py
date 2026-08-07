@@ -1,14 +1,16 @@
 """
-CPU-only VideoMAE action-recognition engine for the /infer/videomae_cpu route.
+VideoMAE action-recognition engine for the /infer/videomae route.
 
 This is "videomaeV2" -- a plain torch.onnx.export of the fine-tuned 5-class
 (fall/fight/run/shoot/throw) checkpoint, keeping VideoMAE's original Conv3d
 patch embedding (a rank-5 `pixel_values` input: batch x frames x channels x
 H x W). MERA's Sakura II compiler can only handle 4D tensors, so this model
-can't be deployed to the NPU at all (it crashes the frontend outright,
-"Could not find layout value H in layout abcde") -- unlike VideoMAEEngine's
-model, which is a Conv3d->Conv2d rewrite specifically so it can compile.
-ONNX Runtime has no such restriction, so this just runs it on CPU as-is.
+can't be deployed to the NPU at all -- it crashes the compiler frontend
+outright ("Could not find layout value H in layout abcde"), not just an
+accuracy bug a rewrite could fix. A Conv3d->Conv2d rewrite (like the one
+used elsewhere for VideoMAE-on-Sakura deployments) would remove the rank-5
+tensor and let it compile, but isn't done here -- ONNX Runtime has no such
+restriction, so this just runs the model on CPU as-is.
 """
 
 import json
@@ -41,9 +43,9 @@ class VideoMAECpuEngine:
             self.session = ort.InferenceSession(str(resolved), providers=["CPUExecutionProvider"])
             self._input_name = self.session.get_inputs()[0].name
             self.processor = VideoMAEImageProcessor.from_pretrained(self.PREPROCESSOR_MODEL_ID)
-            print(f"[npu_handler] loaded videomae_cpu model from {resolved} classes={self.classes}")
+            print(f"[npu_handler] loaded videomae model from {resolved} classes={self.classes}")
         else:
-            print(f"[npu_handler] no videomae_cpu model at {resolved}, running in placeholder mode")
+            print(f"[npu_handler] no videomae model at {resolved}, running in placeholder mode")
 
     @property
     def is_loaded(self) -> bool:
@@ -113,4 +115,4 @@ class VideoMAECpuEngine:
             for i in top_indices
         ]
 
-        return {"mode": "videomae_cpu", "outputs": {"predictions": predictions}}
+        return {"mode": "videomae", "outputs": {"predictions": predictions}}

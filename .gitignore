@@ -1,4 +1,4 @@
 mera-env/*
-services/npu_handler/models/*
+services/npu_handler/
 .env
 mobileclip_blt.ts

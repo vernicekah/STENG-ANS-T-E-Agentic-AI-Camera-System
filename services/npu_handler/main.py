@@ -13,14 +13,13 @@ import onnxruntime as ort
 
 from PIL import Image
 from tokenizers import Tokenizer
-from transformers import VideoMAEImageProcessor
 
 import mera
 from mera_models.utils import flags_to_dict, get_target, get_device_target, set_seeds
 
 from yoloe import YOLOEEngine
 from xclip_engine import XClipEngine
-from videomae_cpu_engine import VideoMAECpuEngine
+from videomae_engine import VideoMAECpuEngine
 from config_loader import CONFIG
 
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
@@ -36,15 +35,13 @@ LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", "/app/models/internv
 INTERNVL_TARGET = os.environ.get("INTERNVL_TARGET", "ip")
 INTERNVL_DEVICE = os.environ.get("INTERNVL_DEVICE", "sakura2")
 
+# VideoMAE runs CPU-only (ONNX Runtime) -- the NPU deployment was removed:
+# its patch embedding is a rank-5 Conv3d tensor and MERA's Sakura II compiler
+# can only handle 4D, so it can't be deployed there at all (hard frontend
+# crash, not just an accuracy bug). See videomae_engine.py's docstring.
 _videomae_cfg = CONFIG["videomae"]
 VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", _videomae_cfg.get("model_path"))
-VIDEOMAE_TARGET = os.environ.get("VIDEOMAE_TARGET", _videomae_cfg.get("target"))
-VIDEOMAE_DEVICE = os.environ.get("VIDEOMAE_DEVICE", _videomae_cfg.get("device"))
 VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", _videomae_cfg.get("classes_path"))
-
-_videomae_cpu_cfg = CONFIG["videomae_cpu"]
-VIDEOMAE_CPU_MODEL_PATH = os.environ.get("VIDEOMAE_CPU_MODEL_PATH", _videomae_cpu_cfg.get("model_path"))
-VIDEOMAE_CPU_CLASSES_PATH = os.environ.get("VIDEOMAE_CPU_CLASSES_PATH", _videomae_cpu_cfg.get("classes_path"))
 
 _yoloe_cfg = CONFIG["yoloe"]
 YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", _yoloe_cfg.get("model_path"))
@@ -566,121 +563,6 @@ class InternVLEngine(InferenceBackend):
         decoded_text = self.tokenizer.decode(generated_tokens, skip_special_tokens=True)
 
         return {"mode": "internvl", "outputs": {"text": decoded_text, "prompt": text}}
-class VideoMAEEngine(InferenceBackend):
-    """VideoMAE action-recognition, fully deployed to the NPU as one MERA
-    graph, via a Conv3d -> Conv2d patch-embedding rewrite.
-
-    An earlier two-stage CPU+NPU split (patch embedding on CPU, transformer +
-    classifier on NPU) worked around a MERA compiler bug where the patch
-    embedding's Conv2D -> Reshape/Transpose chain got fused into a flat
-    permutation that computed the wrong element ordering. The Conv2d rewrite
-    here sidesteps that bug differently: the non-overlapping Conv3d tubelet
-    embedding is algebraically identical to one Conv2d per consecutive
-    frame-pair (rewritten at export time, see the model vendor's
-    VideoMAE_SAKURA export script), which removes every rank-5 tensor from
-    the graph and avoids the buggy fusion, so MERA compiles the whole model
-    -- patch embedding included -- correctly in a single deployment. Exported
-    at opset 14 (not 17) so LayerNorm stays in its decomposed form, which the
-    MERA matcher fuses onto the accelerator instead of leaving on CPU.
-
-    VideoMAE classifies a short clip, not a single frame, so real inference
-    only happens via infer_clip(). Frames are uniformly sampled down to
-    NUM_FRAMES if the caller sends a longer clip.
-    """
-
-    NUM_FRAMES = 8
-    IMAGE_SIZE = 224
-    # HF model id used only to load the matching image processor (resize/crop/
-    # normalize) -- the classification weights come from the MERA deployment,
-    # not from this checkpoint.
-    PREPROCESSOR_MODEL_ID = "MCG-NJU/videomae-base-finetuned-kinetics"
-
-    def __init__(
-        self,
-        model_path: str,
-        target: str = "ip",
-        device: str = "sakura2",
-        device_ids=None,
-        classes_path: str | None = None,
-    ):
-        self.classes = self._load_classes(classes_path)
-        self._runner = None
-        self._processor = None
-
-        resolved = Path(model_path)
-        if resolved.exists():
-            deployment = mera.load_mera_deployment(resolved, target=get_target(target))
-            self._runner = deployment.get_runner(device_target=get_device_target(device), device_ids=device_ids)
-            self._processor = VideoMAEImageProcessor.from_pretrained(self.PREPROCESSOR_MODEL_ID)
-            print(f"[npu_handler] loaded videomae model from {resolved} classes={self.classes}")
-        else:
-            print(f"[npu_handler] no videomae model at {resolved}, running in placeholder mode")
-
-    @property
-    def is_loaded(self) -> bool:
-        return self._runner is not None
-
-    @staticmethod
-    def _load_classes(classes_path: str | None) -> list:
-        if not classes_path or not os.path.isfile(classes_path):
-            return []
-        with open(classes_path) as f:
-            return [line.strip() for line in f if line.strip()]
-
-    @classmethod
-    def _sample_frames(cls, frames_bgr: list) -> list:
-        if len(frames_bgr) <= cls.NUM_FRAMES:
-            return frames_bgr
-        indices = np.linspace(0, len(frames_bgr) - 1, cls.NUM_FRAMES).round().astype(int)
-        return [frames_bgr[i] for i in indices]
-
-    def _preprocess(self, frames_bgr: list) -> np.ndarray:
-        rgb = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames_bgr]
-        inputs = self._processor(rgb, return_tensors="np")
-        pixel_values = inputs["pixel_values"].astype(np.float32)  # (1, T, 3, H, W)
-        return pixel_values.reshape(1, self.NUM_FRAMES * 3, self.IMAGE_SIZE, self.IMAGE_SIZE)
-
-    def infer(self, image_bgr: np.ndarray) -> dict:
-        raise NotImplementedError(
-            f"VideoMAEEngine requires a clip; send {{'frames_b64': [...]}} instead of 'image_b64'"
-        )
-
-    def infer_clip(self, frames_bgr: list) -> dict:
-        if not frames_bgr:
-            raise ValueError("empty clip")
-
-        if not self.is_loaded:
-            mean_bgr = frames_bgr[-1].mean(axis=(0, 1)).tolist()
-            h, w = frames_bgr[-1].shape[:2]
-            return {
-                "mode": "placeholder",
-                "outputs": {"mean_bgr": mean_bgr, "width": w, "height": h},
-            }
-
-        if len(frames_bgr) < self.NUM_FRAMES:
-            return {
-                "mode": "insufficient_frames",
-                "outputs": {"frames_received": len(frames_bgr), "frames_needed": self.NUM_FRAMES},
-            }
-
-        sampled = self._sample_frames(frames_bgr)
-        pixel_values = self._preprocess(sampled)
-        logits = self._runner.set_input(pixel_values).run().get_outputs()[0]  # (1, num_classes)
-
-        exp_logits = np.exp(logits - np.max(logits, axis=-1, keepdims=True))[0]
-        probs = exp_logits / np.sum(exp_logits)
-
-        k = min(5, len(probs))
-        top_indices = np.argsort(probs)[::-1][:k]
-        predictions = [
-            {
-                "label": self.classes[i] if i < len(self.classes) else str(i),
-                "score": float(probs[i]),
-            }
-            for i in top_indices
-        ]
-
-        return {"mode": "videomae", "outputs": {"predictions": predictions}}
 
 
 engines: dict[str, InferenceBackend] = {
@@ -700,12 +582,7 @@ engines: dict[str, InferenceBackend] = {
     ),
     "/infer/videomae": _build_engine(
         "/infer/videomae",
-        lambda: VideoMAEEngine(
-            VIDEOMAE_MODEL_PATH,
-            target=VIDEOMAE_TARGET,
-            device=VIDEOMAE_DEVICE,
-            classes_path=VIDEOMAE_CLASSES_PATH,
-        ),
+        lambda: VideoMAECpuEngine(VIDEOMAE_MODEL_PATH, classes_path=VIDEOMAE_CLASSES_PATH),
     ),
     "/infer/yoloe": _build_engine(
         "/infer/yoloe",
@@ -717,10 +594,6 @@ engines: dict[str, InferenceBackend] = {
     ),
     "/infer/xclip": _build_engine(
         "/infer/xclip", lambda: XClipEngine(XCLIP_MODEL_ID, device=XCLIP_DEVICE, prompts=XCLIP_PROMPTS)
-    ),
-    "/infer/videomae_cpu": _build_engine(
-        "/infer/videomae_cpu",
-        lambda: VideoMAECpuEngine(VIDEOMAE_CPU_MODEL_PATH, classes_path=VIDEOMAE_CPU_CLASSES_PATH),
     ),
 }
 

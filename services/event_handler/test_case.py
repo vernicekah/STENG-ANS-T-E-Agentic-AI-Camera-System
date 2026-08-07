@@ -98,9 +98,9 @@ def test_xclip(base_url, frame_b64, frames_b64):
     return post_json(f"{base_url}/infer/xclip", {"frames_b64": frames_b64}, timeout=120)
 
 
-@register("videomae_cpu")
-def test_videomae_cpu(base_url, frame_b64, frames_b64):
-    return post_json(f"{base_url}/infer/videomae_cpu", {"frames_b64": frames_b64}, timeout=120)
+@register("videomae")
+def test_videomae(base_url, frame_b64, frames_b64):
+    return post_json(f"{base_url}/infer/videomae", {"frames_b64": frames_b64}, timeout=120)
 
 
 def check_health(base_url):
