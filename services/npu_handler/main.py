@@ -564,6 +564,57 @@ class InternVLEngine(InferenceBackend):
 
         return {"mode": "internvl", "outputs": {"text": decoded_text, "prompt": text}}
 
+    def infer_clip(
+            self,
+            frames,
+            text="Describe the image.",
+            model_flags=None,
+        ):
+            """
+            Run InternVL independently on every frame.
+    
+            Args:
+                frames: List of OpenCV BGR images.
+                text: Prompt for every frame.
+                model_flags: Same flags accepted by infer().
+    
+            Returns:
+                {
+                    "mode": "internvl_video",
+                    "outputs": [
+                        "...",
+                        "...",
+                        ...
+                    ]
+                }
+            """
+    
+            if not self.is_loaded:
+                return {
+                    "mode": "placeholder",
+                    "outputs": [],
+                }
+    
+            outputs = []
+    
+            print(f"[InternVL] Running inference on {len(frames)} frames...")
+    
+            for i, frame in enumerate(frames):
+                print(f"[InternVL] Frame {i+1}/{len(frames)}")
+    
+                result = self.infer(
+                    image_bgr=frame,
+                    text=text,
+                    model_flags=model_flags,
+                )
+    
+                outputs.append(result["outputs"]["text"])
+    
+            return {
+                "mode": "internvl_video",
+                "outputs": outputs,
+            }
+
 
 engines: dict[str, InferenceBackend] = {
     "/infer/dino": _build_engine(
