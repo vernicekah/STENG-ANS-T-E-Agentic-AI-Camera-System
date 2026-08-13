@@ -12,11 +12,13 @@ from kafka import KafkaProducer
 
 from video_helper import extract_clip_frames_b64
 from audio_helper import clip_has_audio, extract_clip_audio_f32
+import severity
 from config_loader import CONFIG
 
 CAMERA_TOPIC = os.environ.get("CAMERA_TOPIC", CONFIG.get("kafka", "camera_topic"))
 CLIPS_TOPIC = os.environ.get("CLIPS_TOPIC", CONFIG.get("kafka", "clips_topic"))
 EVENTS_TOPIC = os.environ.get("EVENTS_TOPIC", CONFIG.get("kafka", "events_topic"))
+ALERTS_TOPIC = os.environ.get("ALERTS_TOPIC", CONFIG.get("kafka", "alerts_topic"))
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", CONFIG.get("kafka", "bootstrap_servers"))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", CONFIG.get("server", "service_port")))
 NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_url"))
@@ -281,6 +283,27 @@ def send_overlay_clip_to_camera(frames_b64, timeout=10):
         print(f"[event_handler] Failed to send overlay clip to camera: {exc}")
 
 
+def raise_severity_alerts(kind, videomae_result, xclip_result):
+    """Run severity.py's xclip/videomae modes over this clip's results and
+    publish anything that alerts (fight/fall, see severity.ALERT_LABELS) to
+    ALERTS_TOPIC immediately -- independent of determine_event_type(), which
+    only publishes videomae's *or* xclip's winning label to events.detected,
+    so a fight/fall alert from the losing engine wouldn't otherwise surface.
+    """
+    for verdict in (severity.check("videomae", videomae_result), severity.check("xclip", xclip_result)):
+        if not verdict["alert"]:
+            continue
+        print(f"[event_handler] severity alert: {verdict['mode']} label={verdict['label']}")
+        publish_activity("out", target="alerts", kind=kind, mode=verdict["mode"], label=verdict["label"])
+        alert_payload = {
+            "ts": time.time(),
+            "kind": kind,
+            "source": verdict["mode"],
+            "label": verdict["label"],
+        }
+        publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
+
+
 _shutdown_event = threading.Event()
 
 def determine_event_type(kind, videomae_result, xclip_result, yamnet_result):
@@ -353,6 +376,8 @@ def npu_worker():
             if yamnet_result is not None:
                 print(f"[event_handler] yamnet result: mode={yamnet_result.get('mode')} "
                       f"detections={[d.get('class_name') for d in yamnet_result.get('detections', [])]}")
+
+            raise_severity_alerts(kind, videomae_result, xclip_result)
 
         event_type = determine_event_type(kind, videomae_result, xclip_result, yamnet_result)
         if event_type is not None:

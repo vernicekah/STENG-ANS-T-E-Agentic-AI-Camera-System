@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import shutil
+import subprocess
 import threading
 import time
 import urllib.request
@@ -58,6 +59,13 @@ _latest_frame_jpg = None
 
 _latest_overlay_lock = threading.Lock()
 _latest_overlay_clip_path = None
+
+# TEST_MODE only: how far into TEST_VIDEO_PATH's own audio track the
+# simulated live feed has "played", so each saved clip's muxed-in audio
+# window advances in step with the looping video instead of always starting
+# from 0:00 -- see mux_test_clip_audio / _probe_test_video_duration below.
+_test_audio_cursor_sec = 0.0
+_test_video_duration_sec = None
 
 _det_cfg = CONFIG["detector"]
 _clip_cfg = CONFIG["siglip_verifier"]
@@ -169,6 +177,61 @@ def warm_up_camera(cap):
         time.sleep(0.1)  # let auto-exposure settle
 
 
+def _probe_test_video_duration():
+    """ffprobe TEST_VIDEO_PATH's duration once, cached module-wide -- needed
+    to know when the audio cursor should wrap back to 0 in step with the
+    looping video (capture_image already loops the frames independently).
+    """
+    global _test_video_duration_sec
+    if _test_video_duration_sec is not None:
+        return _test_video_duration_sec
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", TEST_VIDEO_PATH],
+        capture_output=True, timeout=10,
+    )
+    _test_video_duration_sec = float(result.stdout.strip())
+    return _test_video_duration_sec
+
+
+def mux_test_clip_audio(video_path, duration_sec):
+    """TEST_MODE only: cv2.VideoWriter (used by save_clips) is video-only, so
+    a clip built from TEST_VIDEO_PATH never carries its audio track even
+    though the source file has one. Mux in the audio window starting at the
+    current test-audio cursor, advance the cursor, and wrap via
+    -stream_loop -1 on the audio input so a window crossing the end of the
+    source file just continues from its start -- mirrors how capture_image
+    loops the video frames for the same simulated live feed.
+    """
+    global _test_audio_cursor_sec
+    start_sec = _test_audio_cursor_sec
+    duration = _probe_test_video_duration()
+    _test_audio_cursor_sec = (start_sec + duration_sec) % duration
+
+    tmp_path = video_path + ".withaudio.tmp.mp4"
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-y",
+                "-i", video_path,
+                "-stream_loop", "-1", "-ss", str(start_sec), "-i", TEST_VIDEO_PATH,
+                "-t", str(duration_sec),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-shortest",
+                tmp_path,
+            ],
+            capture_output=True, timeout=30,
+        )
+        if result.returncode != 0:
+            print(f"[camera] failed to mux test audio into clip: {result.stderr.decode(errors='replace')}")
+            return
+        os.replace(tmp_path, video_path)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[camera] failed to mux test audio into clip: {exc}")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
 def save_clips(frames, prefix="clip"):
     """Write a sequence of frames to disk as a single mp4 clip. Returns the
     saved file path, or None if there are no frames to write.
@@ -178,7 +241,7 @@ def save_clips(frames, prefix="clip"):
     date = time.strftime("%d_%m_%Y", time.localtime())
     os.makedirs(CLIPS_DIR + "/" + date, exist_ok=True)
     path = os.path.join(CLIPS_DIR, date, f"{prefix}_{int(time.time())}.mp4")
-    
+
 
     h, w = frames[0].shape[:2]
     writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), CLIP_FPS, (w, h))
@@ -187,6 +250,9 @@ def save_clips(frames, prefix="clip"):
             writer.write(frame)
     finally:
         writer.release()
+
+    if TEST_MODE:
+        mux_test_clip_audio(path, len(frames) / CLIP_FPS)
 
     return path
 
