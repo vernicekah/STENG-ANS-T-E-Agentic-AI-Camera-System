@@ -25,6 +25,10 @@ NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", CONFIG.get("npu", "videoma
 NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
+# raw clip bytes published to CLIPS_TOPIC routinely exceed Kafka's 1MB
+# default message size; must be raised together with the broker's own
+# message.max.bytes (see main()).
+MAX_KAFKA_MESSAGE_BYTES = int(os.environ.get("MAX_KAFKA_MESSAGE_BYTES", 20 * 1024 * 1024))
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -42,6 +46,23 @@ def add_to_internal_buffer(data, kind="frame"):
     """Add data to the internal buffer for processing."""
     with _buffer_lock:
         buffer_queue.append((kind, data))
+
+
+def publish_to_kafka(producer, topic, value, key=None):
+    """Fire-and-forget send with an errback for logging -- never blocks the
+    caller (do_POST/npu_worker) waiting on the broker, and a down/unreachable
+    broker degrades to "logged and dropped" rather than taking the caller
+    down with it.
+    """
+    if producer is None:
+        return
+    try:
+        future = producer.send(topic, value=value, key=key)
+        future.add_errback(
+            lambda exc: print(f"[event_handler] failed to publish to '{topic}': {exc}")
+        )
+    except Exception as exc:
+        print(f"[event_handler] failed to publish to '{topic}': {exc}")
 
 
 _activity_subscribers_lock = threading.Lock()
@@ -114,23 +135,32 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         routes = {
-            "/frames": ("image_b64", "frame"),
-            "/clips": ("clip_b64", "clip"),
+            "/frames": ("image_b64", "frame", CAMERA_TOPIC),
+            "/clips": ("clip_b64", "clip", CLIPS_TOPIC),
         }
         route = routes.get(self.path)
         if route is None:
             self.send_response(404)
             self.end_headers()
             return
-        field, kind = route
+        field, kind, topic = route
 
         length = int(self.headers.get("Content-Length", 0))
         try:
             payload = json.loads(self.rfile.read(length))
             data = base64.b64decode(payload[field])
+            camera_id = payload.get("camera_id")
 
             add_to_internal_buffer(data, kind=kind) # kind = "clip" or "frame" depend on the route received from camera
             publish_activity("in", source="camera", kind=kind, bytes=len(data))
+            # raw frame/clip bytes go straight onto Kafka too, decoupled from
+            # the npu inference path below -- camera_id (when the camera
+            # sends one, currently only /clips does) keys the message so a
+            # consumer partitioned by camera sees one camera's clips in order
+            publish_to_kafka(
+                self.producer, topic, data,
+                key=camera_id.encode("utf-8") if camera_id else None,
+            )
             set_status("running", **{f"last_{kind}_at": time.time()})
             response = {"status": "success"}
             status_code = 200
@@ -250,7 +280,6 @@ def npu_worker():
             continue
         kind, data = item
         result = send_to_npu(data, kind=kind)
-        print(f"[event_handler] republished {kind} to '{CAMERA_TOPIC}'")
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")
             if result.get("mode") == "yoloe_clip":
@@ -279,9 +308,66 @@ def npu_worker():
         if event_type is not None:
             publish_activity("out", target="events", kind=kind, event_type=event_type)
             print(f"[event_handler] event_type={event_type}")
+            # last frame of the clip, so a consumer (ai_agent) can act on the
+            # event without needing to separately fetch/correlate the clip
+            # from camera.clips -- everything it needs is in one message
+            try:
+                frame_b64 = extract_clip_frames_b64(data)[-1]
+            except Exception:
+                frame_b64 = None
+            event_payload = {
+                "ts": time.time(),
+                "kind": kind,
+                "event_type": event_type,
+                "frame_b64": frame_b64,
+                "videomae": {
+                    "mode": videomae_result.get("mode"),
+                    "predictions": videomae_result.get("outputs", {}).get("predictions"),
+                } if videomae_result else None,
+                "xclip": {
+                    "mode": xclip_result.get("mode"),
+                    "label": xclip_result.get("outputs", {}).get("label"),
+                } if xclip_result else None,
+            }
+            publish_to_kafka(Handler.producer, EVENTS_TOPIC, json.dumps(event_payload).encode("utf-8"))
+
+
+def kafka_connect_worker():
+    """KafkaProducer(...) raises synchronously (kafka.errors.NoBrokersAvailable)
+    if the broker isn't reachable at construction time. Run off the main
+    thread and retry with backoff instead of letting that crash-loop the
+    whole service -- ingest (POST /frames, POST /clips -> npu_handler) and
+    Kafka publishing are meant to be independent (publish_to_kafka() already
+    no-ops while Handler.producer is None), so a slow/unreachable broker at
+    startup shouldn't block the HTTP server or npu_worker from coming up at
+    all. Found by actually starting event_handler against an unreachable
+    broker, not by reading the code.
+    """
+    backoff = 5
+    while not _shutdown_event.is_set():
+        try:
+            # max_request_size raised well past kafka-python's 1MB default --
+            # clips (CLIP_DURATION_SEC * CLIP_FPS frames of mp4) routinely
+            # exceed that. The broker's own message.max.bytes (and, if
+            # replicated, replica.fetch.max.bytes) must be raised to match
+            # or these sends get accepted locally and rejected server-side.
+            Handler.producer = KafkaProducer(
+                bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                max_request_size=MAX_KAFKA_MESSAGE_BYTES,
+                buffer_memory=max(MAX_KAFKA_MESSAGE_BYTES * 4, 33554432),
+            )
+            print("[event_handler] connected to Kafka")
+            return
+        except Exception as exc:
+            print(f"[event_handler] Kafka broker unreachable ({exc}), retrying in {backoff}s")
+            _shutdown_event.wait(backoff)
+            backoff = min(backoff * 2, 60)
+
+
 def main():
-    Handler.producer = KafkaProducer(bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS)
     set_status("running")
+
+    threading.Thread(target=kafka_connect_worker, daemon=True).start()
 
     worker = threading.Thread(target=npu_worker, daemon=True)
     worker.start()
@@ -304,7 +390,8 @@ def main():
         _shutdown_event.set()
         worker.join(timeout=5)
         server.server_close()
-        Handler.producer.close()
+        if Handler.producer is not None:
+            Handler.producer.close()
         set_status("stopped")
         print("[event_handler] shutdown complete")
 

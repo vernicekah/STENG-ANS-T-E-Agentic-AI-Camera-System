@@ -1,0 +1,8 @@
+# these are bind-mounted at runtime (docker-compose.yml), not baked into
+# the image -- excluding them keeps the build context (and `docker build`'s
+# "Sending build context" step) from shipping several GB of model weights
+# on every build.
+models/
+models_uploaded/
+__pycache__/
+*.pyc

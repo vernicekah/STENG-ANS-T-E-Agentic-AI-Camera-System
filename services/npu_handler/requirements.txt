@@ -1,5 +1,32 @@
-numpy==1.26.4
+# numpy, torch/torchvision, and onnxruntime are pinned and installed
+# earlier in the Dockerfile as part of the MERA SDK stage (their versions
+# are load-bearing for mera/mera-models compatibility) -- don't add them
+# here, a second install here would fight those pins.
 opencv-python-headless==4.10.0.84
-onnxruntime==1.19.2
 Pillow==10.4.0
-tokenizers==0.20.3
+# transformers==4.53.0 (below) requires tokenizers>=0.21,<0.22 -- this used
+# to be pinned to 0.20.3, which conflicted once transformers got pinned
+# properly. 0.21.4 is what mera-models' own install already resolved to.
+tokenizers==0.21.4
+# kafka-python (not -ng) is broken under Python 3.12: its vendored six's
+# lazy-loaded `.moves` submodule doesn't resolve
+# (ModuleNotFoundError: No module named 'kafka.vendor.six.moves'), a known
+# upstream compatibility gap that was never fixed in the original project.
+# kafka-python-ng is the maintained fork with this fixed; same `import kafka`
+# namespace, no code changes needed. event_handler stays on plain
+# kafka-python==2.0.2 since it runs Python 3.11, where this doesn't trigger.
+kafka-python-ng==2.2.3
+
+# not part of EdgeCortix's MERA SDK -- installed manually into the old
+# bind-mounted mera-env at some point, undocumented anywhere until now.
+# transformers pinned to match mera-models 2.6.0's own declared requirement
+# (see the Dockerfile's post-requirements.txt corrective reinstall).
+# ultralytics stays unpinned -- the original working version isn't known;
+# pin it once a build has been verified against real yoloe.py usage.
+transformers==4.53.0
+ultralytics
+
+# audio pipeline (YAMNet)
+tensorflow==2.21.0
+sounddevice>=0.4.6
+PyYAML==6.0.3

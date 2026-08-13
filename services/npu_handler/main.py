@@ -7,6 +7,14 @@ from abc import ABC, abstractmethod
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+# Must be set before transformers/huggingface_hub are imported anywhere below
+# (xclip_engine.py, videomae_engine.py) -- huggingface_hub reads these into
+# module-level constants at import time, so setting them later has no effect.
+# Forces XCLIPModel/VideoMAEImageProcessor.from_pretrained() to resolve
+# purely from the local models/ folder's cached snapshots, never the network.
+os.environ.setdefault("HF_HUB_CACHE", "/app/models")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 import cv2
 import numpy as np
 import onnxruntime as ort
@@ -20,7 +28,21 @@ from mera_models.utils import flags_to_dict, get_target, get_device_target, set_
 from yoloe import YOLOEEngine
 from xclip_engine import XClipEngine
 from videomae_engine import VideoMAECpuEngine
+from fusion_engine import FusionEngine
 from config_loader import CONFIG
+
+from collections import deque
+import tensorflow as tf
+from live_audio import AudioSettings, LiveAudioInput
+from yamnet_utils import (
+    Detection,
+    find_detections,
+    load_audio_lookup,
+    load_class_names,
+    load_yaml,
+    validate_aggregation_methods,
+    validate_lookup_classes,
+)
 
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
 MODEL_PATH = os.environ.get("MODEL_PATH", "/app/models/model.onnx")
@@ -45,6 +67,22 @@ VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", _videomae_cfg.ge
 
 _yoloe_cfg = CONFIG["yoloe"]
 YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", _yoloe_cfg.get("model_path"))
+# Runtime model_path swaps (POST /infer/yoloe {"model_path": ...}) are
+# resolved against this directory and rejected if they'd escape it -- the
+# request body is otherwise-untrusted input and this process can read any
+# file it's handed, so keep it scoped to the mounted, read-only models dir.
+YOLOE_MODELS_DIR = Path(os.environ.get("YOLOE_MODELS_DIR", "/app/models")).resolve()
+# Separate, writable directory for POST /models/yoloe uploads -- YOLOE_MODELS_DIR
+# is bind-mounted read-only in docker-compose.yml (protects the baked-in
+# checkpoints), so uploads land here instead and get merged into the
+# resolver's search path alongside it.
+YOLOE_UPLOAD_DIR = Path(os.environ.get("YOLOE_UPLOAD_DIR", "/app/models_uploaded")).resolve()
+YOLOE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_YOLOE_UPLOAD_BYTES = int(os.environ.get("MAX_YOLOE_UPLOAD_BYTES", 500 * 1024 * 1024))
+# checkpoints can also arrive over Kafka instead of POST /models/yoloe --
+# see yoloe_model_consumer() below.
+KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "192.168.0.109:9092")
+YOLOE_MODEL_TOPIC = os.environ.get("YOLOE_MODEL_TOPIC", "models.yoloe")
 YOLOE_CONF = float(os.environ.get("YOLOE_CONF", _yoloe_cfg.get("conf")))
 # comma-separated; falls back to yoloe.DEFAULT_CLASSES if unset in both env and config
 YOLOE_CLASSES = os.environ.get("YOLOE_CLASSES", _yoloe_cfg.get("classes", fallback=""))
@@ -54,6 +92,24 @@ XCLIP_MODEL_ID = os.environ.get("XCLIP_MODEL_ID", _xclip_cfg.get("model_id"))
 XCLIP_DEVICE = os.environ.get("XCLIP_DEVICE", _xclip_cfg.get("device"))
 # label -> prompt; falls back to xclip_engine.DEFAULT_PROMPTS if the section is absent/empty
 XCLIP_PROMPTS = dict(CONFIG["xclip.prompts"]) if CONFIG.has_section("xclip.prompts") and CONFIG["xclip.prompts"] else None
+
+_fusion_cfg = CONFIG["fusion"]
+FUSION_DINO_DIR = os.environ.get("FUSION_DINO_DIR", _fusion_cfg.get("dino_dir"))
+FUSION_INJECTOR_DIR = os.environ.get("FUSION_INJECTOR_DIR", _fusion_cfg.get("injector_dir"))
+FUSION_STEM_DIR = os.environ.get("FUSION_STEM_DIR", _fusion_cfg.get("stem_dir"))
+FUSION_NECK_DIR = os.environ.get("FUSION_NECK_DIR", _fusion_cfg.get("neck_dir"))
+FUSION_YOLO_CHECKPOINT = os.environ.get("FUSION_YOLO_CHECKPOINT", _fusion_cfg.get("yolo_checkpoint"))
+FUSION_YOLO_WEIGHTS = os.environ.get("FUSION_YOLO_WEIGHTS", _fusion_cfg.get("yolo_weights"))
+FUSION_TARGET = os.environ.get("FUSION_TARGET", _fusion_cfg.get("target"))
+FUSION_DEVICE = os.environ.get("FUSION_DEVICE", _fusion_cfg.get("device"))
+FUSION_CONF = float(os.environ.get("FUSION_CONF", _fusion_cfg.get("conf")))
+FUSION_IOU = float(os.environ.get("FUSION_IOU", _fusion_cfg.get("iou")))
+FUSION_CLASSES = os.environ.get("FUSION_CLASSES", _fusion_cfg.get("classes", fallback=""))
+
+YAMNET_MODEL_PATH = os.environ.get("YAMNET_MODEL_PATH","/app/models/yamnet",)
+YAMNET_CLASS_MAP_PATH = os.environ.get("YAMNET_CLASS_MAP_PATH","/app/models/yamnet_class_map.csv",)
+YAMNET_LOOKUP_PATH = os.environ.get("YAMNET_LOOKUP_PATH","/app/config/audio_lookup.yaml",)
+YAMNET_CONFIG_PATH = os.environ.get("YAMNET_CONFIG_PATH","/app/config/live_config.yaml",)
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -88,6 +144,31 @@ class InferenceBackend(ABC):
             raise ValueError("empty clip")
         return self.infer(frames_bgr[-1], **kwargs)
 
+class LiveAudioBackend(ABC):
+    """Common interface for continuously running audio engines."""
+
+    @property
+    @abstractmethod
+    def is_loaded(self) -> bool:
+        ...
+
+    @property
+    @abstractmethod
+    def is_running(self) -> bool:
+        ...
+
+    @abstractmethod
+    def start(self) -> None:
+        ...
+
+    @abstractmethod
+    def stop(self) -> None:
+        ...
+
+    @abstractmethod
+    def get_latest_result(self) -> dict:
+        ...
+
 
 class FailedEngine(InferenceBackend):
     """Stand-in for a route whose engine raised during construction (bad
@@ -116,8 +197,6 @@ def _build_engine(route: str, factory) -> InferenceBackend:
     except Exception as exc:
         print(f"[npu_handler] {route} engine failed to load ({exc!r}), running in placeholder mode")
         return FailedEngine(exc)
-
-
 
 
 class DinoEngine(InferenceBackend):
@@ -616,6 +695,442 @@ class InternVLEngine(InferenceBackend):
             }
 
 
+class YamnetEngine(LiveAudioBackend):
+    def __init__(
+        self,
+        model_path: str,
+        class_map_path: str,
+        lookup_path: str,
+        config_path: str,
+    ):
+        self.model_path = Path(model_path)
+        self.class_map_path = Path(class_map_path)
+        self.lookup_path = Path(lookup_path)
+        self.config_path = Path(config_path)
+
+        self.model = None
+        self.class_names: list[str] = []
+        self.class_lookup = {}
+
+        self.audio_settings: AudioSettings | None = None
+
+        self.window_samples = 0
+        self.hops_per_window = 0
+        self.decision_window_count = 5
+        self.decision_stride = 5
+        self.top_k = 10
+
+        self.priority_thresholds: dict[str, float] = {}
+        self.aggregation_methods: dict[str, str] = {}
+
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._result_lock = threading.Lock()
+
+        self._latest_result = {
+            "status": "starting",
+            "mode": "live_yamnet",
+            "detections": [],
+        }
+
+        self._load()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.model is not None
+
+    @property
+    def is_running(self) -> bool:
+        return (
+            self._thread is not None
+            and self._thread.is_alive()
+        )
+
+    def _load(self) -> None:
+        config = load_yaml(self.config_path)
+
+        audio_config = config.get("audio", {})
+        live_config = config.get(
+            "live_inference",
+            {},
+        )
+
+        sample_rate = int(
+            audio_config.get("sample_rate", 16000)
+        )
+
+        device = audio_config.get("device")
+
+        window_seconds = float(
+            live_config.get("window_seconds", 0.96)
+        )
+
+        hop_seconds = float(
+            live_config.get("hop_seconds", 0.48)
+        )
+
+        self.decision_window_count = int(
+            live_config.get(
+                "decision_window_count",
+                5,
+            )
+        )
+
+        self.decision_stride = int(
+            live_config.get(
+                "decision_stride",
+                self.decision_window_count,
+            )
+        )
+
+        self.top_k = int(live_config.get("top_k", 10))
+
+        warmup_runs = int(
+            live_config.get("warmup_runs", 1)
+        )
+
+        self.priority_thresholds = {
+            str(priority): float(threshold)
+            for priority, threshold
+            in live_config.get(
+                "priority_thresholds",
+                {
+                    "P1": 0.35,
+                    "P2": 0.50,
+                    "P3": 0.65,
+                    "P4": 1.00,
+                },
+            ).items()
+        }
+
+        self.aggregation_methods = {
+            str(priority): str(method).lower()
+            for priority, method
+            in live_config.get(
+                "aggregation",
+                {
+                    "P1": "max",
+                    "P2": "mean",
+                    "P3": "mean",
+                    "P4": "mean",
+                },
+            ).items()
+        }
+
+        if sample_rate != 16000:
+            raise ValueError(
+                "YAMNet expects a 16,000 Hz waveform."
+            )
+
+        if self.decision_window_count <= 0:
+            raise ValueError(
+                "decision_window_count must be greater than zero."
+            )
+
+        if self.decision_stride <= 0:
+            raise ValueError(
+                "decision_stride must be greater than zero."
+            )
+
+        if self.decision_stride > self.decision_window_count:
+            raise ValueError(
+                "decision_stride cannot be greater than "
+                "decision_window_count."
+            )
+
+        window_samples = round(
+            sample_rate * window_seconds
+        )
+
+        hop_samples = round(
+            sample_rate * hop_seconds
+        )
+
+        if window_samples % hop_samples != 0:
+            raise ValueError(
+                "window_seconds must be an exact multiple "
+                "of hop_seconds."
+            )
+
+        self.window_samples = window_samples
+        self.hops_per_window = (
+            window_samples // hop_samples
+        )
+
+        validate_aggregation_methods(
+            self.aggregation_methods
+        )
+
+        if not self.model_path.exists():
+            print(
+                f"[npu_handler] no YAMNet model at "
+                f"{self.model_path}"
+            )
+            return
+
+        self.class_names = load_class_names(
+            self.class_map_path
+        )
+
+        self.class_lookup = load_audio_lookup(
+            self.lookup_path
+        )
+
+        validate_lookup_classes(
+            self.class_names,
+            self.class_lookup,
+        )
+
+        print(
+            f"[npu_handler] loading YAMNet from "
+            f"{self.model_path}"
+        )
+
+        self.model = tf.saved_model.load(
+            str(self.model_path)
+        )
+
+        self.audio_settings = AudioSettings(
+            sample_rate=sample_rate,
+            channels=1,
+            hop_seconds=hop_seconds,
+            device=device,
+        )
+
+        silent_waveform = np.zeros(
+            self.window_samples,
+            dtype=np.float32,
+        )
+
+        for _ in range(warmup_runs):
+            self.model(silent_waveform)
+
+        print("[npu_handler] YAMNet loaded")
+
+    def start(self) -> None:
+        if not self.is_loaded:
+            print(
+                "[npu_handler] YAMNet not loaded; "
+                "live inference will not start"
+            )
+            return
+
+        if self.is_running:
+            return
+
+        self._stop_event.clear()
+
+        self._thread = threading.Thread(
+            target=self._run_live_loop,
+            name="yamnet-live-inference",
+            daemon=True,
+        )
+
+        self._thread.start()
+
+        print("[npu_handler] live YAMNet started")
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+        self._thread = None
+
+    def get_latest_result(self) -> dict:
+        with self._result_lock:
+            return dict(self._latest_result)
+
+    def _run_live_loop(self) -> None:
+        if self.audio_settings is None:
+            return
+
+        audio_hops: deque[np.ndarray] = deque(
+            maxlen=self.hops_per_window
+        )
+
+        decision_scores: deque[np.ndarray] = deque(
+            maxlen=self.decision_window_count
+        )
+
+        total_window_count = 0
+        windows_since_decision = 0
+        decision_number = 0
+
+        try:
+            with LiveAudioInput(
+                self.audio_settings
+            ) as microphone:
+
+                while not self._stop_event.is_set():
+                    try:
+                        newest_hop = microphone.read_hop(
+                            timeout=1.0
+                        )
+                    except TimeoutError:
+                        continue
+
+                    audio_hops.append(newest_hop)
+
+                    if len(audio_hops) < self.hops_per_window:
+                        continue
+
+                    waveform = np.concatenate(
+                        tuple(audio_hops)
+                    ).astype(np.float32)
+
+                    inference_start = time.perf_counter()
+
+                    scores, _, _ = self.model(waveform)
+
+                    inference_ms = (
+                        time.perf_counter()
+                        - inference_start
+                    ) * 1000
+
+                    window_scores = tf.reduce_mean(
+                        scores,
+                        axis=0,
+                    ).numpy()
+
+                    decision_scores.append(window_scores)
+
+                    total_window_count += 1
+                    windows_since_decision += 1
+
+                    enough_scores = (
+                        len(decision_scores)
+                        == self.decision_window_count
+                    )
+
+                    stride_reached = (
+                        windows_since_decision
+                        >= self.decision_stride
+                    )
+
+                    if not (
+                        enough_scores
+                        and stride_reached
+                    ):
+                        continue
+
+                    stacked_scores = np.stack(
+                        tuple(decision_scores),
+                        axis=0,
+                    )
+
+                    detections = find_detections(
+                        decision_scores=stacked_scores,
+                        class_names=self.class_names,
+                        class_lookup=self.class_lookup,
+                        priority_thresholds=(
+                            self.priority_thresholds
+                        ),
+                        aggregation_methods=(
+                            self.aggregation_methods
+                        ),
+                        top_k=self.top_k,
+                    )
+
+                    decision_number += 1
+
+                    latest_result = self._build_result(
+                        decision_number=decision_number,
+                        detections=detections,
+                        inference_ms=inference_ms,
+                        total_window_count=(
+                            total_window_count
+                        ),
+                        dropped_chunks=(
+                            microphone.dropped_chunks
+                        ),
+                    )
+
+                    with self._result_lock:
+                        self._latest_result = latest_result
+
+                    windows_since_decision = 0
+
+                    retain_count = (
+                        self.decision_window_count
+                        - self.decision_stride
+                    )
+
+                    if retain_count == 0:
+                        decision_scores.clear()
+                    else:
+                        retained = list(
+                            decision_scores
+                        )[-retain_count:]
+
+                        decision_scores.clear()
+                        decision_scores.extend(retained)
+
+        except Exception as exc:
+            with self._result_lock:
+                self._latest_result = {
+                    "status": "error",
+                    "mode": "live_yamnet",
+                    "message": str(exc),
+                    "timestamp": time.time(),
+                }
+
+            print(
+                f"[npu_handler] YAMNet error: {exc}"
+            )
+
+    def _build_result(
+        self,
+        decision_number: int,
+        detections: list[Detection],
+        inference_ms: float,
+        total_window_count: int,
+        dropped_chunks: int,
+    ) -> dict:
+        speech_detected = any(
+            detection.category == "human_speech"
+            for detection in detections
+        )
+
+        high_priority_detected = any(
+            detection.priority == "P1"
+            for detection in detections
+        )
+
+        return {
+            "status": "running",
+            "mode": "live_yamnet",
+            "decision_number": decision_number,
+            "total_window_count": total_window_count,
+            "inference_ms": inference_ms,
+            "speech_detected": speech_detected,
+            "call_whisper": speech_detected,
+            "high_priority_detected": (
+                high_priority_detected
+            ),
+            "dropped_audio_chunks": dropped_chunks,
+            "detections": [
+                {
+                    "class_name": detection.class_name,
+                    "score": detection.score,
+                    "category": detection.category,
+                    "priority": detection.priority,
+                }
+                for detection in detections
+            ],
+            "timestamp": time.time(),
+        }
+
+# audio model 
+yamnet_engine = YamnetEngine(
+    model_path=YAMNET_MODEL_PATH,
+    class_map_path=YAMNET_CLASS_MAP_PATH,
+    lookup_path=YAMNET_LOOKUP_PATH,
+    config_path=YAMNET_CONFIG_PATH,
+)
+
+# image model
 engines: dict[str, InferenceBackend] = {
     "/infer/dino": _build_engine(
         "/infer/dino", lambda: DinoEngine(DINO_MODEL_PATH, target_str=DINO_TARGET, device_str=DINO_DEVICE)
@@ -646,11 +1161,148 @@ engines: dict[str, InferenceBackend] = {
     "/infer/xclip": _build_engine(
         "/infer/xclip", lambda: XClipEngine(XCLIP_MODEL_ID, device=XCLIP_DEVICE, prompts=XCLIP_PROMPTS)
     ),
+    "/infer/fusion": _build_engine(
+        "/infer/fusion",
+        lambda: FusionEngine(
+            FUSION_DINO_DIR, FUSION_INJECTOR_DIR, FUSION_STEM_DIR, FUSION_NECK_DIR,
+            FUSION_YOLO_CHECKPOINT, FUSION_YOLO_WEIGHTS,
+            device=FUSION_DEVICE, target=FUSION_TARGET, conf=FUSION_CONF, iou=FUSION_IOU,
+            classes=FUSION_CLASSES.split(",") if FUSION_CLASSES else None,
+        ),
+    ),
 }
+
+# Continuous background engines, keyed by path like `engines` but polled with
+# GET instead of dispatched with POST -- there's no per-request image, so the
+# route just reports whatever the background thread most recently decided.
+live_engines: dict[str, LiveAudioBackend] = {
+    "/audio/yamnet": yamnet_engine,
+}
+
+
+def save_yoloe_checkpoint(filename: str, data: bytes) -> Path:
+    """Write checkpoint bytes into YOLOE_UPLOAD_DIR under a sanitized
+    filename, atomically (temp file + rename) so a concurrent
+    set_model()/inference call never observes a partially-written file.
+    Shared by the POST /models/yoloe handler and yoloe_model_consumer().
+    """
+    safe_name = Path(filename).name  # drop any directory components
+    if not safe_name or safe_name in (".", ".."):
+        raise ValueError(f"invalid filename {filename!r}")
+    if Path(safe_name).suffix not in (".pt", ".pth"):
+        raise ValueError("only .pt/.pth checkpoints are accepted")
+
+    dest = (YOLOE_UPLOAD_DIR / safe_name).resolve()
+    if dest != YOLOE_UPLOAD_DIR and YOLOE_UPLOAD_DIR not in dest.parents:
+        raise ValueError(f"resolved filename escapes {YOLOE_UPLOAD_DIR}")
+
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    return dest
+
+
+def activate_yoloe_checkpoint(dest: Path) -> YOLOEEngine:
+    engine = engines.get("/infer/yoloe")
+    if not isinstance(engine, YOLOEEngine):
+        raise RuntimeError("yoloe engine unavailable")
+    engine.set_model(str(dest))
+    return engine
+
+
+def yoloe_model_consumer():
+    """Background thread: hot-swap the yoloe checkpoint as new ones arrive
+    on YOLOE_MODEL_TOPIC, instead of (or alongside) POST /models/yoloe.
+
+    Message value is the raw .pt/.pth bytes -- no base64, unlike the HTTP
+    upload path, since Kafka carries binary natively. Filename comes from a
+    'filename' header (falls back to the message key); an 'activate' header
+    of exactly b'false' stages the file without swapping the live model.
+
+    SECURITY NOTE: same as POST /models/yoloe -- this loads (torch.load, via
+    ultralytics) whatever bytes show up on the topic, and a malicious
+    checkpoint can execute arbitrary code on load. Anyone who can produce to
+    YOLOE_MODEL_TOPIC can make npu_handler run their code; keep that topic
+    as locked down as you'd keep the HTTP endpoint.
+    """
+    from kafka import KafkaConsumer
+    from kafka.errors import KafkaError
+
+    # This is a daemon thread with nothing supervising it -- if the initial
+    # KafkaConsumer(...) connect isn't wrapped, an unreachable broker at
+    # container startup (or a later broker restart) kills this thread once,
+    # silently, and the Kafka model-delivery path is gone for the rest of
+    # the container's life with no sign of it in /health. Retry instead.
+    consumer = None
+    backoff = 5
+    while consumer is None:
+        try:
+            consumer = KafkaConsumer(
+                YOLOE_MODEL_TOPIC,
+                bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                group_id="npu_handler-yoloe-models",
+                fetch_max_bytes=MAX_YOLOE_UPLOAD_BYTES,
+                max_partition_fetch_bytes=MAX_YOLOE_UPLOAD_BYTES,
+            )
+        except KafkaError as exc:
+            print(f"[npu_handler] yoloe model consumer: broker unreachable ({exc}), retrying in {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+    print(f"[npu_handler] yoloe model consumer listening on '{YOLOE_MODEL_TOPIC}' ({KAFKA_BOOTSTRAP_SERVERS})")
+
+    while True:
+        try:
+            for message in consumer:
+                try:
+                    headers = dict(message.headers or [])
+                    filename_bytes = headers.get("filename") or message.key
+                    if not filename_bytes:
+                        raise ValueError("message has no filename (set a 'filename' header or Kafka key)")
+                    filename = filename_bytes.decode("utf-8")
+                    activate = headers.get("activate", b"true") != b"false"
+
+                    dest = save_yoloe_checkpoint(filename, message.value)
+                    print(f"[npu_handler] received yoloe checkpoint '{filename}' via Kafka ({len(message.value)} bytes)")
+
+                    if activate:
+                        engine = activate_yoloe_checkpoint(dest)
+                        print(f"[npu_handler] yoloe model swapped to {engine.model_path} via Kafka")
+                except Exception as exc:
+                    # per-message failure (bad payload, engine unavailable,
+                    # ...) -- log and keep consuming, don't tear down the loop
+                    print(f"[npu_handler] failed to process yoloe model message: {exc}")
+        except KafkaError as exc:
+            # connection-level failure (broker dropped, etc.) -- the
+            # `for message in consumer` iterator itself raised. Recreate the
+            # consumer rather than let the thread die.
+            print(f"[npu_handler] yoloe model consumer lost connection ({exc}), reconnecting in 5s")
+            time.sleep(5)
+            try:
+                consumer.close()
+            except Exception:
+                pass
+            consumer = KafkaConsumer(
+                YOLOE_MODEL_TOPIC,
+                bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                group_id="npu_handler-yoloe-models",
+                fetch_max_bytes=MAX_YOLOE_UPLOAD_BYTES,
+                max_partition_fetch_bytes=MAX_YOLOE_UPLOAD_BYTES,
+            )
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        live_engine = live_engines.get(self.path)
+        if live_engine is not None:
+            body = json.dumps(live_engine.get_latest_result()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if self.path != "/health":
             self.send_response(404)
             self.end_headers()
@@ -672,7 +1324,88 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("could not decode image")
         return image
 
+    @staticmethod
+    def _resolve_yoloe_model_path(candidate: str) -> str:
+        """Resolve a user-supplied model_path against the two allowed roots
+        (the read-only bundled models dir, and the writable upload dir) and
+        reject anything (../.., an absolute path elsewhere) that would read
+        outside both of them.
+        """
+        candidate_path = Path(candidate)
+        roots = [YOLOE_UPLOAD_DIR, YOLOE_MODELS_DIR] if not candidate_path.is_absolute() else [None]
+
+        for root in roots:
+            resolved = candidate_path if root is None else (root / candidate_path)
+            resolved = resolved.resolve()
+            for allowed in (YOLOE_UPLOAD_DIR, YOLOE_MODELS_DIR):
+                if resolved == allowed or allowed in resolved.parents:
+                    if resolved.exists():
+                        return str(resolved)
+                    break  # right root, wrong filename -- no point trying the other root
+
+        raise FileNotFoundError(
+            f"model_path {candidate!r} not found under {YOLOE_UPLOAD_DIR} or {YOLOE_MODELS_DIR}"
+        )
+
+    def _handle_yoloe_upload(self):
+        """POST /models/yoloe {"filename": "...", "checkpoint_b64": "...", "activate": bool}
+
+        Writes an uploaded checkpoint into YOLOE_UPLOAD_DIR so it can then be
+        selected via POST /infer/yoloe {"model_path": "<filename>"} (or
+        immediately via "activate": true here).
+
+        SECURITY NOTE: loading a .pt checkpoint means the yoloe engine's
+        loader (torch.load under the hood, via ultralytics) deserializes
+        whatever bytes were uploaded -- a malicious checkpoint can execute
+        arbitrary code on load, same as any other untrusted pickle. This
+        endpoint has no auth, matching the rest of this service, which is
+        only acceptable while npu_handler stays on the private Docker
+        network as documented; do not expose it beyond that boundary, and
+        only feed it checkpoints from a source you trust.
+        """
+        length = int(self.headers.get("Content-Length", 0))
+        if length > MAX_YOLOE_UPLOAD_BYTES:
+            body = json.dumps({
+                "status": "error",
+                "message": f"upload of {length} bytes exceeds MAX_YOLOE_UPLOAD_BYTES ({MAX_YOLOE_UPLOAD_BYTES})",
+            }).encode("utf-8")
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        try:
+            payload = json.loads(self.rfile.read(length))
+            data = base64.b64decode(payload["checkpoint_b64"])
+            dest = save_yoloe_checkpoint(payload["filename"], data)
+
+            response = {"status": "success", "saved_to": str(dest), "bytes": len(data)}
+
+            if payload.get("activate"):
+                engine = activate_yoloe_checkpoint(dest)
+                response["mode"] = "yoloe_config_updated"
+                response["model_path"] = engine.model_path
+                response["classes"] = engine.classes
+
+            status_code = 200
+        except Exception as exc:
+            response = {"status": "error", "message": str(exc)}
+            status_code = 400
+
+        body = json.dumps(response).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
+        if self.path == "/models/yoloe":
+            self._handle_yoloe_upload()
+            return
+
         engine = engines.get(self.path)
         if engine is None:
             self.send_response(404)
@@ -682,6 +1415,29 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         try:
             payload = json.loads(self.rfile.read(length))
+
+            if isinstance(engine, YOLOEEngine) and ("classes" in payload or "model_path" in payload):
+                if "model_path" in payload:
+                    engine.set_model(self._resolve_yoloe_model_path(payload["model_path"]))
+                if "classes" in payload:
+                    engine.set_classes(payload["classes"])
+                if "image_b64" not in payload and "frames_b64" not in payload:
+                    # config-only request: apply the swap and stop, no frame
+                    # to run inference on.
+                    response = {
+                        "status": "success",
+                        "mode": "yoloe_config_updated",
+                        "model_path": engine.model_path,
+                        "classes": engine.classes,
+                    }
+                    body = json.dumps(response).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
             extra_kwargs = {}
             if isinstance(engine, InternVLEngine) and "text" in payload:
                 extra_kwargs["text"] = payload["text"]
@@ -692,6 +1448,11 @@ class Handler(BaseHTTPRequestHandler):
                     extra_kwargs["model_flags"] = payload["model_flags"]
                 if "query_image_b64" in payload:
                     extra_kwargs["query_image_bgr"] = self._decode_image(payload["query_image_b64"])
+            if isinstance(engine, FusionEngine):
+                if "conf" in payload:
+                    extra_kwargs["conf"] = float(payload["conf"])
+                if "iou" in payload:
+                    extra_kwargs["iou"] = float(payload["iou"])
 
             start = time.time()
             if "frames_b64" in payload:
@@ -726,11 +1487,19 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     loaded = {path: engine.is_loaded for path, engine in engines.items()}
+    loaded.update({path: engine.is_loaded for path, engine in live_engines.items()})
     set_status("running", models_loaded=loaded)
+
+    threading.Thread(target=yoloe_model_consumer, daemon=True).start()
+
+    for engine in live_engines.values():
+        engine.start()
+
     server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
-        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, POST /infer/yoloe, POST /infer/xclip)"
+        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, POST /infer/yoloe, "
+        "POST /infer/xclip, POST /infer/fusion, POST /models/yoloe, GET /audio/yamnet)"
     )
     server.serve_forever()
 

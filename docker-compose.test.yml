@@ -1,0 +1,16 @@
+# Override for running camera in test mode without a physical webcam.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.test.yml up camera
+#
+# `devices: []` here replaces (not appends to) the base file's
+# CAMERA_DEVICE passthrough -- Compose merges list-type fields like
+# `devices` by replacement when a second -f file sets them, not by
+# concatenation. Without this, `docker compose up` fails outright on any
+# host without /dev/video0, even with CAMERA_TEST_MODE=true, because Docker
+# resolves device mappings at container start regardless of whether the
+# app itself ends up touching them.
+services:
+  camera:
+    devices: !override []
+    environment:
+      CAMERA_TEST_MODE: "true"

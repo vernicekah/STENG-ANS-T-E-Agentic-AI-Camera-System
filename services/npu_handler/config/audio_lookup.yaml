@@ -1,0 +1,118 @@
+
+### High Priority ###
+emergency:
+  priority: P1
+  description: Emergency warning sounds
+  classes:
+    - Siren
+    - Police car (siren)
+    - Ambulance (siren)
+    - Fire engine, fire truck (siren)
+    - Fire alarm
+    - Smoke detector, smoke alarm
+    - Civil defense siren
+    - Alarm
+    - Alarm clock
+    - Buzzer
+
+hazards:
+  priority: P1
+  description: Dangerous events
+  classes:
+    - Explosion
+    - Gunshot, gunfire
+    - Machine gun
+    - Fusillade
+    - Artillery fire
+    - Fireworks
+    - Firecracker
+    - Boom
+    - Burst, pop
+    - Fire
+    - Crackle
+
+human_distress:
+  priority: P1
+  description: Strong indicators of distress or emergency
+  classes:
+    - Shout
+    - Bellow
+    - Whoop
+    - Yell
+    - Children shouting
+    - Screaming
+    - Crying, sobbing
+    - Baby cry, infant cry
+    - Whimper
+    - Wail, moan
+    - Groan
+    - Gasp
+
+### Medium Priority ###
+human_speech:
+  priority: P2
+  description: General speech-related sounds.
+  # direct to whisper-model for transcription
+  classes:
+    - Speech
+    - Child speech, kid speaking
+    - Conversation
+    - Narration, monologue
+    - Babbling
+    - Speech synthesizer
+    - Whispering
+
+impacts:
+  priority: P2
+  description: Physical impacts and collisions.
+  classes:
+    - Bang
+    - Smash, crash
+    - Breaking
+    - Shatter
+    - Crack
+    - Thump, thud
+    - Thunk
+    - Slap, smack
+    - Whack, thwack
+    - Crushing
+
+vehicles:
+  priority: P2
+  description: Transport-related sounds.
+  classes:
+    - Vehicle
+    - Car
+    - Truck
+    - Bus
+    - Motorcycle
+    - Train
+    - Aircraft
+    - Helicopter
+    - Bicycle
+    - Traffic noise, roadway noise
+
+human_activity:
+  priority: P2
+  description: Human movement and interaction.
+  classes:
+    - Run
+    - Walk, footsteps
+    - Shuffle
+    - Hands
+    - Finger snapping
+    - Clapping
+    - Cheering
+    - Applause
+
+machinery:
+  priority: P2
+  description: Machinery and powered equipment.
+  classes:
+    - Engine
+    - Chainsaw
+    - Drill
+    - Power tool
+    - Jackhammer
+    - Lawn mower
+    - Vacuum cleaner

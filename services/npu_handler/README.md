@@ -7,6 +7,31 @@ or a placeholder response when a model isn't mounted. One process serves
 health checks and all inference routes on a single port (`SERVICE_PORT`,
 default `8084`).
 
+## Vendoring the MERA SDK
+
+The MERA SDK (`mera`, `mera2-runtime`, `mera-tvm-runtime`, `mera-models`) is
+EdgeCortix's proprietary wheel bundle, not on PyPI, and not committed to
+this repo (see `.gitignore`) -- it's baked into the image at *build* time
+now instead of bind-mounted from the host at *run* time (that's the change
+this section replaces; see git history for the old approach and why it
+existed). Before `docker compose build npu_handler` will succeed, stage the
+cp312 runtime wheels from EdgeCortix's `mera_package_v2.6.0_linux_x86_64_*`
+download into:
+
+```
+services/npu_handler/vendor/mera/pip/
+  mera-2.6.0-cp312-cp312-manylinux_2_27_x86_64.whl
+  mera2_runtime-2.6.0-cp312-cp312-manylinux_2_27_x86_64.whl
+  mera_tvm_runtime-2.6.0-cp312-cp312-manylinux_2_27_x86_64.whl
+  mera_models-2.6.0-py3-none-any.whl
+```
+
+(found in the downloaded package under `mera_package/install_mera/pip/`).
+`mera-tvm-runtime`, not the larger `mera-tvm-full` -- this service only runs
+already-compiled MERA deployments, it never compiles one itself. Every dev
+machine and build host needs its own copy staged here; nothing under
+`vendor/` is version-controlled.
+
 ## Running it
 
 Via docker-compose (from the repo root):
@@ -15,16 +40,8 @@ Via docker-compose (from the repo root):
 docker compose up npu_handler
 ```
 
-This builds the image, bind-mounts `./services/npu_handler/models` into
-`/app/models`, and bind-mounts the host's `mera-env` venv + uv Python
-interpreter so the container can use MERA without baking it into the image
-(see comments in `Dockerfile` and `docker-compose.yml`). Override the host
-paths with a `.env` file if yours differ from the defaults:
-
-```
-MERA_ENV_HOST_PATH=/path/to/mera-env
-MERA_UV_PYTHON_HOST_PATH=/path/to/uv/python/cpython-3.10-linux-x86_64-gnu
-```
+This builds the image (baking in the MERA SDK from `vendor/mera/pip/` per
+above) and bind-mounts `./services/npu_handler/models` into `/app/models`.
 
 Standalone (without docker), from this directory:
 

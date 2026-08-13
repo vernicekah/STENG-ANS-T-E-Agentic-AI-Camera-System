@@ -9,6 +9,16 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# Must be set before transformers/huggingface_hub are imported anywhere below
+# (siglip_verifier.py) -- huggingface_hub reads these into module-level
+# constants at import time, so setting them later has no effect. Forces
+# AutoModel/AutoProcessor.from_pretrained() to resolve purely from this
+# service's own models/ folder, never the network -- mirrors npu_handler's
+# main.py, so the whole system is portable by copying models/ folders around,
+# not by depending on a host-wide ~/.cache/huggingface.
+os.environ.setdefault("HF_HUB_CACHE", "/app/models")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 import cv2
 import numpy as np
 
@@ -20,6 +30,8 @@ _cam_cfg = CONFIG["camera"]
 
 CAPTURE_INTERVAL_SEC = float(os.environ.get("CAPTURE_INTERVAL_SEC", _cam_cfg.get("capture_interval_sec")))
 CAMERA_DEVICE = os.environ.get("CAMERA_DEVICE", _cam_cfg.get("camera_device"))
+TEST_MODE = os.environ.get("CAMERA_TEST_MODE", _cam_cfg.get("test_mode")).lower() in {"1", "true", "yes", "on"}
+TEST_VIDEO_PATH = os.environ.get("TEST_VIDEO_PATH", _cam_cfg.get("test_video_path"))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", _cam_cfg.get("service_port")))
 OVERLAY_STREAM_PORT = int(os.environ.get("OVERLAY_STREAM_PORT", _cam_cfg.get("overlay_stream_port")))
 EVENT_HANDLER_URL = os.environ.get("EVENT_HANDLER_URL", _cam_cfg.get("event_handler_url"))
@@ -123,6 +135,14 @@ def save_overlay_clip(frames):
 
 
 def open_camera():
+    if TEST_MODE:
+        if not os.path.isfile(TEST_VIDEO_PATH):
+            raise RuntimeError(f"CAMERA_TEST_MODE is on but no video found at {TEST_VIDEO_PATH}")
+        cap = cv2.VideoCapture(TEST_VIDEO_PATH)
+        if not cap.isOpened():
+            raise RuntimeError(f"Failed to open test video at {TEST_VIDEO_PATH}")
+        return cap
+
     cap = cv2.VideoCapture(CAMERA_DEVICE)
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open camera at {CAMERA_DEVICE}")
@@ -131,12 +151,19 @@ def open_camera():
 
 def capture_image(cap):
     ret, frame = cap.read()
+    if not ret and TEST_MODE:
+        # hit end of file -- loop back to the start so the file simulates a
+        # continuous live feed instead of ending after one pass
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        ret, frame = cap.read()
     if not ret:
         raise RuntimeError("Failed to read frame from camera")
     return frame
 
 
 def warm_up_camera(cap):
+    if TEST_MODE:
+        return  # no auto-exposure to settle when reading from a file
     for _ in range(WARMUP_FRAMES):
         capture_image(cap)
         time.sleep(0.1)  # let auto-exposure settle
@@ -467,6 +494,8 @@ def main():
 
     cap = open_camera()
     warm_up_camera(cap)
+    if TEST_MODE:
+        print(f"[camera] TEST_MODE: looping {TEST_VIDEO_PATH} as a simulated live feed")
     print(f"[camera] warmed up, capturing {CLIP_DURATION_SEC}s clips to {CLIPS_DIR} every {CAPTURE_INTERVAL_SEC}s per frame")
 
     try:

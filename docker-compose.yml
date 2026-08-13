@@ -8,16 +8,27 @@ services:
       - "8081:8081"
       - "8085:8085"
     volumes:
-      # siglip_verifier.py's SiglipVerifier downloads google/siglip-base-patch16-224
-      # (~780MB) from the HF Hub on first run -- mount the host's already-populated
-      # cache so it doesn't repeat the multi-hour stall npu_handler's X-CLIP hit
-      # downloading fresh (see npu_handler's HF_HUB_CACHE/HF_HUB_OFFLINE for the
-      # same fix there).
-      - ${HF_CACHE_HOST_PATH:-/home/genai-pc-1/.cache/huggingface}:/root/.cache/huggingface:ro
+      # siglip_verifier.py's SiglipVerifier loads google/siglip-base-patch16-224
+      # from this service's own models/ folder (see HF_HUB_CACHE below) --
+      # scoped per-service like npu_handler's models/, not the host's global
+      # ~/.cache/huggingface, so the whole system stays portable by just
+      # copying models/ folders around.
+      - ./services/camera/models:/app/models:ro
+      # only read when CAMERA_TEST_MODE=true (see TEST_VIDEO_PATH below) --
+      # mounted unconditionally so toggling test mode doesn't need a compose
+      # edit, just an env var
+      - ${TEST_VIDEO_HOST_PATH:-./camera-clips/05_08_2026/clip_1785920836.mp4}:/app/test_video.mp4:ro
     environment:
       CAMERA_ID: ${CAMERA_ID:-Camera02}
+      HF_HUB_CACHE: /app/models
       HF_HUB_OFFLINE: "1"
       CAMERA_DEVICE: ${CAMERA_DEVICE:-/dev/video0}
+      # test mode: loop /app/test_video.mp4 instead of opening CAMERA_DEVICE --
+      # devices: below still requires CAMERA_DEVICE to exist on the host even
+      # with this on, since Docker resolves device mappings at container
+      # start regardless of whether the app ends up touching them
+      CAMERA_TEST_MODE: ${CAMERA_TEST_MODE:-false}
+      TEST_VIDEO_PATH: /app/test_video.mp4
       EVENT_HANDLER_URL: ${EVENT_HANDLER_URL:-http://event_handler:8082/frames}
       EVENT_HANDLER_CLIPS_URL: ${EVENT_HANDLER_CLIPS_URL:-http://event_handler:8082/clips}
       NPU_HANDLER_URL: ${NPU_HANDLER_URL:-http://npu_handler:8084/infer/dino}
@@ -61,7 +72,9 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-192.168.0.109:9092}
       EVENTS_TOPIC: ${EVENTS_TOPIC:-events.detected}
       RESULTS_TOPIC: ${RESULTS_TOPIC:-agent.results}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # local rule-based routing only (main.py's ROUTING table) -- no cloud
+      # LLM call, so no API key needed here
+      NPU_HANDLER_BASE_URL: ${NPU_HANDLER_BASE_URL:-http://npu_handler:8084}
       SERVICE_PORT: 8083
     restart: unless-stopped
 
@@ -70,11 +83,34 @@ services:
     container_name: npu_handler
     ports:
       - "8084:8084"
+    # Sakura2 PCIe device passthrough (/dev/sakura_pcie*, /dev/hugepages) was
+    # tried here and reverted: with it in place, loading the fusion engine's
+    # real deployments against actual hardware got through dinov3 (~2.5min)
+    # and injector (~1.75min) but then hung indefinitely partway through
+    # yolo_stem -- a much smaller graph that should have loaded faster than
+    # dinov3, not stalled for 4+ minutes at 100% CPU with zero progress.
+    # Engine construction happens before the HTTP server starts listening,
+    # so that hang took the whole service down, not just /infer/fusion.
+    # Needs real investigation (possibly the board wants to be reset
+    # between loads, or the four deployments can't all be opened
+    # concurrently against the same device) before this goes back in.
     volumes:
       - ./services/npu_handler/models:/app/models:ro
-      - ${MERA_ENV_HOST_PATH:-./mera-env}:/mera-env:ro
-      - ${MERA_UV_PYTHON_HOST_PATH:-/home/genai-pc-1/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu}:/home/genai-pc-1/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu:ro
+      # writable -- POST /models/yoloe lands uploaded checkpoints here (see
+      # YOLOE_UPLOAD_DIR in main.py); kept separate from the ro mount above
+      - ./services/npu_handler/models_uploaded:/app/models_uploaded
       - ./mobileclip_blt.ts:/app/mobileclip_blt.ts:ro
+      # mera-env is a uv-managed venv whose console scripts/symlinks are
+      # baked to host paths (see Dockerfile) -- bind-mount it and the uv
+      # python it points to, rather than baking the MERA SDK into the image
+      # at build time. Every dev machine needs its own mera-env populated
+      # (see services/npu_handler/README.md) before this will run.
+      - ${MERA_ENV_HOST_PATH:-./mera-env}:/mera-env:ro
+      # mera-env/bin/python is a chain of symlinks (python -> the unversioned
+      # cpython-3.10-... alias -> the real cpython-3.10.20-... dir) -- mount
+      # the whole uv python directory, not just one subdir, so the chain
+      # resolves inside the container too.
+      - ${MERA_UV_PYTHON_HOST_PATH:-/home/genai-pc-1/.local/share/uv/python}:/home/genai-pc-1/.local/share/uv/python:ro
     environment:
       SERVICE_PORT: 8084
       MODEL_PATH: /app/models/model.onnx
@@ -84,4 +120,5 @@ services:
       HF_HUB_CACHE: /app/models
       HF_HUB_OFFLINE: "1"
       YOLOE_MODEL_PATH: /app/models/yoloe-v8s-seg.pt
+      YOLOE_UPLOAD_DIR: /app/models_uploaded
     restart: unless-stopped

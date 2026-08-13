@@ -1,4 +1,15 @@
 mera-env/*
-services/npu_handler/
+
 .env
 mobileclip_blt.ts
+__pycache__/
+*.py[cod]
+mera-env
+services/npu_handler/models_uploaded/*
+!services/npu_handler/models_uploaded/.gitkeep
+
+services/npu_handler/models/
+services/npu_handler/models.zip
+services/camera/models/
+
+services/npu_handler/vendor/
