@@ -7,30 +7,80 @@ or a placeholder response when a model isn't mounted. One process serves
 health checks and all inference routes on a single port (`SERVICE_PORT`,
 default `8084`).
 
-## Vendoring the MERA SDK
+## Setting up `mera-env` (required on every machine that runs this)
 
 The MERA SDK (`mera`, `mera2-runtime`, `mera-tvm-runtime`, `mera-models`) is
 EdgeCortix's proprietary wheel bundle, not on PyPI, and not committed to
-this repo (see `.gitignore`) -- it's baked into the image at *build* time
-now instead of bind-mounted from the host at *run* time (that's the change
-this section replaces; see git history for the old approach and why it
-existed). Before `docker compose build npu_handler` will succeed, stage the
-cp312 runtime wheels from EdgeCortix's `mera_package_v2.6.0_linux_x86_64_*`
-download into:
+this repo (see `.gitignore`). It's **bind-mounted from the host at run
+time**, not baked into the image at build time (that used to be the case;
+baking it in made every `docker build` reinstall the entire SDK + torch +
+transformers from scratch, several minutes even with layer caching -- see
+git history around "remove mera-env" / the switch back for the full
+reasoning). The tradeoff: this is fast to rebuild, but `mera-env/` is
+host-specific and does **not** travel with `git pull` or `docker build` --
+every machine that runs `npu_handler` needs its own populated copy.
 
-```
-services/npu_handler/vendor/mera/pip/
-  mera-2.6.0-cp312-cp312-manylinux_2_27_x86_64.whl
-  mera2_runtime-2.6.0-cp312-cp312-manylinux_2_27_x86_64.whl
-  mera_tvm_runtime-2.6.0-cp312-cp312-manylinux_2_27_x86_64.whl
-  mera_models-2.6.0-py3-none-any.whl
-```
+**Symptom if this isn't set up**: `npu_handler` fails to start with
+`exec: "python": executable file not found in $PATH` -- the bind mount is
+empty/missing, `PATH="/mera-env/bin:${PATH}"` resolves to nothing, and the
+bare `ubuntu:24.04` base image never gets its own Python installed (it
+relies entirely on the mounted venv).
 
-(found in the downloaded package under `mera_package/install_mera/pip/`).
-`mera-tvm-runtime`, not the larger `mera-tvm-full` -- this service only runs
-already-compiled MERA deployments, it never compiles one itself. Every dev
-machine and build host needs its own copy staged here; nothing under
-`vendor/` is version-controlled.
+To populate `mera-env` on a new machine:
+
+1. Get EdgeCortix's `mera_package_v2.6.0_linux_x86_64_*` download and run
+   its own installer (`install_mera/`) to produce a `mera-env` venv (cp310,
+   via `uv venv --seed --python 3.10`) with `mera`, `mera2-runtime`,
+   `mera-tvm-runtime`, `mera-models`, `torch`, `transformers`, `onnxruntime`,
+   `opencv`, etc. already installed.
+2. Copy (or leave in place and point `MERA_ENV_HOST_PATH` at) that venv.
+   If copied to a different path than where it was originally built, its
+   console scripts still have shebangs baked to the *original* path (e.g.
+   `mera-env/bin/pip`'s shebang points at wherever `uv venv` first created
+   it) -- use `mera-env/bin/python3 -m pip install ...`, never the `pip`
+   script directly, or installs silently land in the wrong (original)
+   venv instead of the copy.
+3. Install the packages this repo's code needs beyond the base SDK (not
+   part of EdgeCortix's bundle):
+   ```bash
+   mera-env/bin/python3 -m pip install --no-cache-dir \
+     kafka-python-ng==2.2.3 "sounddevice>=0.4.6" tensorflow==2.21.0 ultralytics
+   mera-env/bin/python3 -m pip install --no-cache-dir \
+     "git+https://github.com/ultralytics/CLIP.git"
+   ```
+   (versions should match `requirements.txt` in this directory.)
+4. In `.env` at the repo root, set `MERA_ENV_HOST_PATH` to that venv's path,
+   and `MERA_UV_PYTHON_HOST_PATH` to the **parent** directory of the uv
+   python install it points to (e.g. `~/.local/share/uv/python`, not one
+   specific `cpython-3.10.20-...` subdir) -- `mera-env/bin/python` is a
+   symlink chain through an unversioned alias directory that needs its
+   sibling real-version directory present alongside it to resolve.
+
+## Getting `mobileclip_blt.ts`
+
+`yoloe.py`'s `set_classes()` call triggers Ultralytics to lazily download
+MobileCLIP-BLT's text encoder (~572MB TorchScript file) into its current
+working directory (`/app` in-container) the first time the yoloe engine
+initializes. `docker-compose.yml` bind-mounts an already-downloaded copy at
+`./mobileclip_blt.ts:/app/mobileclip_blt.ts:ro` so it's never re-fetched on
+every container recreate (and never corrupted by a recreate interrupting the
+download mid-transfer).
+
+If that file is missing on a new machine, there's no separate
+download/conversion step to run manually -- just let Ultralytics do its
+normal first-run download, then capture the result for the mount:
+
+1. Comment out the `mobileclip_blt.ts` line in `docker-compose.yml`'s
+   `npu_handler` volumes (the mount would otherwise be a read-only
+   directory pointing nowhere, and Docker will auto-create an empty
+   directory there if the host file doesn't exist -- blocking the write).
+2. `docker compose up -d npu_handler` with network access; watch the logs
+   for `Downloading ... mobileclip_blt.ts` to confirm it's fetching.
+3. Once it's loaded (`[npu_handler] loaded yoloe model from ...` in the
+   logs), copy it out: `docker cp npu_handler:/app/mobileclip_blt.ts
+   ./mobileclip_blt.ts` (run from the repo root).
+4. Uncomment the volume line and `docker compose up -d npu_handler` again
+   to pick up the mount.
 
 ## Running it
 
@@ -40,13 +90,15 @@ Via docker-compose (from the repo root):
 docker compose up npu_handler
 ```
 
-This builds the image (baking in the MERA SDK from `vendor/mera/pip/` per
-above) and bind-mounts `./services/npu_handler/models` into `/app/models`.
+This builds the image (system libs + app code only, no SDK) and bind-mounts
+`mera-env`, the uv python it points to, and `./services/npu_handler/models`
+into the container.
 
-Standalone (without docker), from this directory:
+Standalone (without docker), from this directory, using the venv's own
+interpreter:
 
 ```bash
-python main.py
+../../mera-env/bin/python3 main.py
 ```
 
 ## Configuration

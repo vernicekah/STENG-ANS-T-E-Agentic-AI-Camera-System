@@ -17,7 +17,7 @@ services:
       # only read when CAMERA_TEST_MODE=true (see TEST_VIDEO_PATH below) --
       # mounted unconditionally so toggling test mode doesn't need a compose
       # edit, just an env var
-      - ${TEST_VIDEO_HOST_PATH:-./camera-clips/05_08_2026/clip_1785920836.mp4}:/app/test_video.mp4:ro
+      - ${TEST_VIDEO_HOST_PATH:-./services/camera/True Test.mp4}:/app/test_video.mp4:ro
     environment:
       CAMERA_ID: ${CAMERA_ID:-Camera02}
       HF_HUB_CACHE: /app/models
@@ -31,7 +31,7 @@ services:
       TEST_VIDEO_PATH: /app/test_video.mp4
       EVENT_HANDLER_URL: ${EVENT_HANDLER_URL:-http://event_handler:8082/frames}
       EVENT_HANDLER_CLIPS_URL: ${EVENT_HANDLER_CLIPS_URL:-http://event_handler:8082/clips}
-      NPU_HANDLER_URL: ${NPU_HANDLER_URL:-http://npu_handler:8084/infer/dino}
+      NPU_HANDLER_URL: ${NPU_HANDLER_URL:-http://npu_handler:8084/infer/yoloe}
       NPU_VIDEOMAE_URL: ${NPU_VIDEOMAE_URL:-http://npu_handler:8084/infer/videomae}
       UPLOAD_TO_DASHBOARD: ${UPLOAD_TO_DASHBOARD:-true}
       DASHBOARD_API_BASE_URL: ${DASHBOARD_API_BASE_URL:-http://192.168.0.109/api}
@@ -58,7 +58,7 @@ services:
       CAMERA_TOPIC: ${CAMERA_TOPIC:-camera.frames}
       CLIPS_TOPIC: ${CLIPS_TOPIC:-camera.clips}
       EVENTS_TOPIC: ${EVENTS_TOPIC:-events.detected}
-      NPU_HANDLER_URL: ${NPU_HANDLER_URL:-http://npu_handler:8084/infer/dino}
+      NPU_HANDLER_URL: ${NPU_HANDLER_URL:-http://npu_handler:8084/infer/yoloe}
       CAMERA_OVERLAY_URL: ${CAMERA_OVERLAY_URL:-http://camera:8085/overlay}
       SERVICE_PORT: 8082
     restart: unless-stopped
@@ -109,8 +109,16 @@ services:
       # mera-env/bin/python is a chain of symlinks (python -> the unversioned
       # cpython-3.10-... alias -> the real cpython-3.10.20-... dir) -- mount
       # the whole uv python directory, not just one subdir, so the chain
-      # resolves inside the container too.
-      - ${MERA_UV_PYTHON_HOST_PATH:-/home/genai-pc-1/.local/share/uv/python}:/home/genai-pc-1/.local/share/uv/python:ro
+      # resolves inside the container too. The symlink TARGETS are absolute
+      # paths baked in when that mera-env was originally built (uv writes
+      # e.g. /home/<user>/.local/share/uv/python/... at venv-creation time),
+      # so the container-side path must match whatever's actually baked into
+      # this specific mera-env, not just this machine's default -- both the
+      # host source and container target are overridable for that reason.
+      # A different username on the machine that built mera-env means both
+      # MERA_UV_PYTHON_HOST_PATH and MERA_UV_PYTHON_CONTAINER_PATH need to
+      # point at that baked-in path, not this default.
+      - ${MERA_UV_PYTHON_HOST_PATH:-/home/genai-pc-1/.local/share/uv/python}:${MERA_UV_PYTHON_CONTAINER_PATH:-/home/genai-pc-1/.local/share/uv/python}:ro
     environment:
       SERVICE_PORT: 8084
       MODEL_PATH: /app/models/model.onnx

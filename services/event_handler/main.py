@@ -23,7 +23,9 @@ NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_u
 # npu_worker only calls these for kind == "clip", never for single frames.
 NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", CONFIG.get("npu", "videomae_url"))
 NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
+NPU_YAMNET_URL = os.environ.get("NPU_YAMNET_URL", CONFIG.get("npu", "yamnet_url"))
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
+AUDIO_POLL_INTERVAL_SEC = float(os.environ.get("AUDIO_POLL_INTERVAL", CONFIG.get("npu", "audio_poll_interval")))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
 # raw clip bytes published to CLIPS_TOPIC routinely exceed Kafka's 1MB
 # default message size; must be raised together with the broker's own
@@ -224,6 +226,21 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe"):
 
 
 
+def poll_yamnet():
+    """GET npu_handler's live /audio/yamnet route. Unlike send_to_npu, there's
+    no payload to POST -- yamnet runs continuously against the mic in
+    npu_handler's own background thread, so this just reads whatever decision
+    it most recently made.
+    """
+    try:
+        request = urllib.request.Request(NPU_YAMNET_URL, method="GET")
+        with urllib.request.urlopen(request, timeout=NPU_REQUEST_TIMEOUT) as response:
+            return json.loads(response.read())
+    except Exception as exc:
+        print(f"[event_handler] Failed to poll NPU (yamnet): {exc}")
+        return None
+
+
 def send_overlay_clip_to_camera(frames_b64, timeout=10):
     """POST a clip's worth of annotated (jpg-b64) frames back to camera's
     /overlay route in one request; camera assembles them into an mp4 that
@@ -332,6 +349,57 @@ def npu_worker():
             publish_to_kafka(Handler.producer, EVENTS_TOPIC, json.dumps(event_payload).encode("utf-8"))
 
 
+def audio_worker():
+    """Poll npu_handler's live yamnet decisions and turn detections into
+    events, the audio-side counterpart to npu_worker()'s video pipeline.
+
+    yamnet makes a new decision every decision_stride windows (~2.4s by
+    default); `last_decision` skips re-publishing the same decision while we
+    wait for the next one.
+    """
+    last_decision = None
+    while not _shutdown_event.is_set():
+        result = poll_yamnet()
+        if result is None or result.get("status") != "running":
+            _shutdown_event.wait(AUDIO_POLL_INTERVAL_SEC)
+            continue
+
+        decision_number = result.get("decision_number")
+        if decision_number is None or decision_number == last_decision:
+            _shutdown_event.wait(AUDIO_POLL_INTERVAL_SEC)
+            continue
+        last_decision = decision_number
+
+        detections = result.get("detections") or []
+        publish_activity(
+            "in", source="npu_handler", engine="yamnet", kind="audio",
+            detections=len(detections), high_priority=result.get("high_priority_detected"),
+        )
+
+        if detections:
+            top = detections[0]
+            print(f"[event_handler] yamnet detections: {[d.get('class_name') for d in detections]}")
+            event_type = f"audio:{top.get('category', top.get('class_name'))}"
+            publish_activity("out", target="events", kind="audio", event_type=event_type)
+            print(f"[event_handler] event_type={event_type}")
+
+            event_payload = {
+                "ts": time.time(),
+                "kind": "audio",
+                "event_type": event_type,
+                "yamnet": {
+                    "mode": result.get("mode"),
+                    "speech_detected": result.get("speech_detected"),
+                    "call_whisper": result.get("call_whisper"),
+                    "high_priority_detected": result.get("high_priority_detected"),
+                    "detections": detections,
+                },
+            }
+            publish_to_kafka(Handler.producer, EVENTS_TOPIC, json.dumps(event_payload).encode("utf-8"))
+
+        _shutdown_event.wait(AUDIO_POLL_INTERVAL_SEC)
+
+
 def kafka_connect_worker():
     """KafkaProducer(...) raises synchronously (kafka.errors.NoBrokersAvailable)
     if the broker isn't reachable at construction time. Run off the main
@@ -372,6 +440,9 @@ def main():
     worker = threading.Thread(target=npu_worker, daemon=True)
     worker.start()
 
+    audio = threading.Thread(target=audio_worker, daemon=True)
+    audio.start()
+
     server = ThreadingHTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     server.daemon_threads = True  # don't let a lingering /activity/stream connection block shutdown
 
@@ -389,6 +460,7 @@ def main():
         print("[event_handler] shutting down...")
         _shutdown_event.set()
         worker.join(timeout=5)
+        audio.join(timeout=5)
         server.server_close()
         if Handler.producer is not None:
             Handler.producer.close()
