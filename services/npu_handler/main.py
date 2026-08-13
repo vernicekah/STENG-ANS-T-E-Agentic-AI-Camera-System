@@ -1122,7 +1122,60 @@ class YamnetEngine(LiveAudioBackend):
             "timestamp": time.time(),
         }
 
-# audio model 
+    def infer_clip_audio(self, waveform: np.ndarray) -> dict:
+        """Run YAMNet once over a whole clip's waveform (e.g. the ~5s of
+        audio pulled out of a camera clip), instead of the live loop's
+        manual hop-by-hop windowing. The tf-hub YAMNet model already slides
+        its own 0.96s/0.48s window internally when given a longer waveform,
+        so a single call returns one score row per internal frame -- those
+        rows are exactly what find_detections expects as decision_scores.
+        """
+        if not self.is_loaded:
+            return {
+                "status": "error",
+                "mode": "yamnet_clip",
+                "message": "YAMNet model not loaded",
+            }
+
+        if waveform.size < self.window_samples:
+            waveform = np.pad(waveform, (0, self.window_samples - waveform.size))
+
+        inference_start = time.perf_counter()
+        scores, _, _ = self.model(waveform.astype(np.float32))
+        inference_ms = (time.perf_counter() - inference_start) * 1000
+
+        detections = find_detections(
+            decision_scores=scores.numpy(),
+            class_names=self.class_names,
+            class_lookup=self.class_lookup,
+            priority_thresholds=self.priority_thresholds,
+            aggregation_methods=self.aggregation_methods,
+            top_k=self.top_k,
+        )
+
+        speech_detected = any(detection.category == "human_speech" for detection in detections)
+        high_priority_detected = any(detection.priority == "P1" for detection in detections)
+
+        return {
+            "status": "success",
+            "mode": "yamnet_clip",
+            "inference_ms": inference_ms,
+            "speech_detected": speech_detected,
+            "call_whisper": speech_detected,
+            "high_priority_detected": high_priority_detected,
+            "detections": [
+                {
+                    "class_name": detection.class_name,
+                    "score": detection.score,
+                    "category": detection.category,
+                    "priority": detection.priority,
+                }
+                for detection in detections
+            ],
+            "timestamp": time.time(),
+        }
+
+# audio model
 yamnet_engine = YamnetEngine(
     model_path=YAMNET_MODEL_PATH,
     class_map_path=YAMNET_CLASS_MAP_PATH,
@@ -1401,9 +1454,44 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _handle_yamnet_clip(self):
+        """POST /infer/yamnet {"audio_b64": "<mono f32le PCM @ 16kHz>"}
+
+        Separate from the generic `engines` dispatch below because the
+        payload is a raw waveform, not an image_b64/frames_b64 frame --
+        there's nothing for `_decode_image` to do here.
+        """
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            payload = json.loads(self.rfile.read(length))
+            waveform = np.frombuffer(base64.b64decode(payload["audio_b64"]), dtype=np.float32)
+
+            start = time.time()
+            result = yamnet_engine.infer_clip_audio(waveform)
+            latency_ms = (time.time() - start) * 1000
+
+            response = {**result, "latency_ms": latency_ms}
+            status_code = 200 if result.get("status") == "success" else 400
+            set_status("running", last_infer_at=time.time(), latency_ms=latency_ms)
+        except Exception as exc:
+            set_status("degraded", reason=str(exc))
+            response = {"status": "error", "message": str(exc)}
+            status_code = 400
+
+        body = json.dumps(response).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         if self.path == "/models/yoloe":
             self._handle_yoloe_upload()
+            return
+
+        if self.path == "/infer/yamnet":
+            self._handle_yamnet_clip()
             return
 
         engine = engines.get(self.path)
@@ -1499,7 +1587,7 @@ def main():
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
         "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, POST /infer/yoloe, "
-        "POST /infer/xclip, POST /infer/fusion, POST /models/yoloe, GET /audio/yamnet)"
+        "POST /infer/xclip, POST /infer/fusion, POST /infer/yamnet, POST /models/yoloe, GET /audio/yamnet)"
     )
     server.serve_forever()
 

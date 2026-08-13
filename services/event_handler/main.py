@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from kafka import KafkaProducer
 
 from video_helper import extract_clip_frames_b64
+from audio_helper import clip_has_audio, extract_clip_audio_f32
 from config_loader import CONFIG
 
 CAMERA_TOPIC = os.environ.get("CAMERA_TOPIC", CONFIG.get("kafka", "camera_topic"))
@@ -25,7 +26,6 @@ NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", CONFIG.get("npu", "videoma
 NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_YAMNET_URL = os.environ.get("NPU_YAMNET_URL", CONFIG.get("npu", "yamnet_url"))
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
-AUDIO_POLL_INTERVAL_SEC = float(os.environ.get("AUDIO_POLL_INTERVAL", CONFIG.get("npu", "audio_poll_interval")))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
 # raw clip bytes published to CLIPS_TOPIC routinely exceed Kafka's 1MB
 # default message size; must be raised together with the broker's own
@@ -226,18 +226,39 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe"):
 
 
 
-def poll_yamnet():
-    """GET npu_handler's live /audio/yamnet route. Unlike send_to_npu, there's
-    no payload to POST -- yamnet runs continuously against the mic in
-    npu_handler's own background thread, so this just reads whatever decision
-    it most recently made.
+def send_audio_to_npu(clip_bytes):
+    """Extract the clip's audio track and POST it to npu_handler's
+    /infer/yamnet route (a single batch inference over the whole ~5s clip,
+    not the live mic loop behind GET /audio/yamnet). Returns None if the
+    clip has no audio track, extraction fails, or the request fails.
     """
+    if not clip_has_audio(clip_bytes):
+        return None
+
+    waveform_bytes = extract_clip_audio_f32(clip_bytes)
+    if waveform_bytes is None:
+        return None
+
     try:
-        request = urllib.request.Request(NPU_YAMNET_URL, method="GET")
+        body = {"audio_b64": base64.b64encode(waveform_bytes).decode("ascii")}
+        payload = json.dumps(body).encode("utf-8")
+        publish_activity("out", target="npu_handler", engine="yamnet", kind="clip", bytes=len(payload))
+        request = urllib.request.Request(
+            NPU_YAMNET_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         with urllib.request.urlopen(request, timeout=NPU_REQUEST_TIMEOUT) as response:
-            return json.loads(response.read())
+            result = json.loads(response.read())
+            publish_activity(
+                "in", source="npu_handler", engine="yamnet", kind="clip",
+                mode=result.get("mode"), latency_ms=result.get("latency_ms"),
+            )
+            return result
     except Exception as exc:
-        print(f"[event_handler] Failed to poll NPU (yamnet): {exc}")
+        publish_activity("in", source="npu_handler", engine="yamnet", kind="clip", error=str(exc))
+        print(f"[event_handler] Failed to send to NPU (yamnet): {exc}")
         return None
 
 
@@ -262,15 +283,17 @@ def send_overlay_clip_to_camera(frames_b64, timeout=10):
 
 _shutdown_event = threading.Event()
 
-def determine_event_type(kind, videomae_result, xclip_result):
+def determine_event_type(kind, videomae_result, xclip_result, yamnet_result):
     """Determine the event type for a clip from the two action-recognition
-    engines' results. videomae is the fine-tuned classifier (closed 5-class
-    vocabulary matching this project's threat prompts) so it wins when it
-    loaded a real model; xclip (zero-shot, no training needed to add/change
-    classes) is the fallback when videomae is unavailable.
+    engines' results, falling back to audio when neither has one. videomae is
+    the fine-tuned classifier (closed 5-class vocabulary matching this
+    project's threat prompts) so it wins when it loaded a real model; xclip
+    (zero-shot, no training needed to add/change classes) is next; yamnet
+    (audio) only wins when the clip had no usable video-based verdict at all,
+    e.g. a gunshot or scream just off-camera.
 
-    Only clips carry enough frames for either engine; single frames return
-    None.
+    Only clips carry enough frames for either video engine; single frames
+    return None.
     """
     if kind != "clip":
         return None
@@ -284,6 +307,11 @@ def determine_event_type(kind, videomae_result, xclip_result):
         label = xclip_result.get("outputs", {}).get("label")
         if label:
             return label
+
+    if yamnet_result and yamnet_result.get("mode") == "yamnet_clip":
+        detections = yamnet_result.get("detections") or []
+        if detections:
+            return f"audio:{detections[0].get('category', detections[0].get('class_name'))}"
 
     return None
 
@@ -309,7 +337,7 @@ def npu_worker():
                     send_overlay_clip_to_camera(overlay_frames)
                     publish_activity("out", target="camera", kind=kind, frames=len(overlay_frames))
 
-        videomae_result = xclip_result = None
+        videomae_result = xclip_result = yamnet_result = None
         if kind == "clip":
             videomae_result = send_to_npu(data, kind=kind, url=NPU_VIDEOMAE_URL, engine="videomae")
             if videomae_result is not None:
@@ -321,7 +349,12 @@ def npu_worker():
                 print(f"[event_handler] xclip result: mode={xclip_result.get('mode')} "
                       f"label={xclip_result.get('outputs', {}).get('label')}")
 
-        event_type = determine_event_type(kind, videomae_result, xclip_result)
+            yamnet_result = send_audio_to_npu(data)
+            if yamnet_result is not None:
+                print(f"[event_handler] yamnet result: mode={yamnet_result.get('mode')} "
+                      f"detections={[d.get('class_name') for d in yamnet_result.get('detections', [])]}")
+
+        event_type = determine_event_type(kind, videomae_result, xclip_result, yamnet_result)
         if event_type is not None:
             publish_activity("out", target="events", kind=kind, event_type=event_type)
             print(f"[event_handler] event_type={event_type}")
@@ -345,59 +378,15 @@ def npu_worker():
                     "mode": xclip_result.get("mode"),
                     "label": xclip_result.get("outputs", {}).get("label"),
                 } if xclip_result else None,
-            }
-            publish_to_kafka(Handler.producer, EVENTS_TOPIC, json.dumps(event_payload).encode("utf-8"))
-
-
-def audio_worker():
-    """Poll npu_handler's live yamnet decisions and turn detections into
-    events, the audio-side counterpart to npu_worker()'s video pipeline.
-
-    yamnet makes a new decision every decision_stride windows (~2.4s by
-    default); `last_decision` skips re-publishing the same decision while we
-    wait for the next one.
-    """
-    last_decision = None
-    while not _shutdown_event.is_set():
-        result = poll_yamnet()
-        if result is None or result.get("status") != "running":
-            _shutdown_event.wait(AUDIO_POLL_INTERVAL_SEC)
-            continue
-
-        decision_number = result.get("decision_number")
-        if decision_number is None or decision_number == last_decision:
-            _shutdown_event.wait(AUDIO_POLL_INTERVAL_SEC)
-            continue
-        last_decision = decision_number
-
-        detections = result.get("detections") or []
-        publish_activity(
-            "in", source="npu_handler", engine="yamnet", kind="audio",
-            detections=len(detections), high_priority=result.get("high_priority_detected"),
-        )
-
-        if detections:
-            top = detections[0]
-            print(f"[event_handler] yamnet detections: {[d.get('class_name') for d in detections]}")
-            event_type = f"audio:{top.get('category', top.get('class_name'))}"
-            publish_activity("out", target="events", kind="audio", event_type=event_type)
-            print(f"[event_handler] event_type={event_type}")
-
-            event_payload = {
-                "ts": time.time(),
-                "kind": "audio",
-                "event_type": event_type,
                 "yamnet": {
-                    "mode": result.get("mode"),
-                    "speech_detected": result.get("speech_detected"),
-                    "call_whisper": result.get("call_whisper"),
-                    "high_priority_detected": result.get("high_priority_detected"),
-                    "detections": detections,
-                },
+                    "mode": yamnet_result.get("mode"),
+                    "speech_detected": yamnet_result.get("speech_detected"),
+                    "call_whisper": yamnet_result.get("call_whisper"),
+                    "high_priority_detected": yamnet_result.get("high_priority_detected"),
+                    "detections": yamnet_result.get("detections"),
+                } if yamnet_result else None,
             }
             publish_to_kafka(Handler.producer, EVENTS_TOPIC, json.dumps(event_payload).encode("utf-8"))
-
-        _shutdown_event.wait(AUDIO_POLL_INTERVAL_SEC)
 
 
 def kafka_connect_worker():
@@ -440,9 +429,6 @@ def main():
     worker = threading.Thread(target=npu_worker, daemon=True)
     worker.start()
 
-    audio = threading.Thread(target=audio_worker, daemon=True)
-    audio.start()
-
     server = ThreadingHTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     server.daemon_threads = True  # don't let a lingering /activity/stream connection block shutdown
 
@@ -460,7 +446,6 @@ def main():
         print("[event_handler] shutting down...")
         _shutdown_event.set()
         worker.join(timeout=5)
-        audio.join(timeout=5)
         server.server_close()
         if Handler.producer is not None:
             Handler.producer.close()
