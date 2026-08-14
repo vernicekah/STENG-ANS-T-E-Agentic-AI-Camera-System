@@ -48,4 +48,32 @@ live_inference:
     P3: 0.65
     P4: 1.00
 
+whisper:
+  # Seconds of audio kept before speech onset, prepended to every
+  # transcribed segment so words spoken right as YAMNet triggers aren't cut
+  # off.
+  pre_roll_s: 2.0
+
+  # Seconds of continued silence (no further "human_speech" decisions from
+  # YAMNet) required before a segment is closed out and sent to Whisper.
+  # This must also exceed YAMNet's decision cadence (decision_stride times
+  # hop_seconds), otherwise continuous speech can be split between decisions.
+  post_roll_s: 3.0
+
+  # Safety cap: a segment is finalized and transcribed even if YAMNet keeps
+  # reporting speech past this length, so one long conversation doesn't grow
+  # the buffer unbounded.
+  max_segment_s: 20.0
+
+  # Segments shorter than this (e.g. one stray YAMNet decision) are dropped
+  # without running Whisper.
+  min_segment_s: 1.0
+
+  # RMS level below which a finalized segment is treated as silence and
+  # skipped, avoiding wasted NPU inference on near-silent audio.
+  minimum_audio_level: 0.01
+
+  # Reload speech_lookup.yaml before matching each transcript, so keyword
+  # edits take effect without restarting the service.
+  reload_lookup_each_chunk: true
 

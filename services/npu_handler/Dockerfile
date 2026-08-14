@@ -17,7 +17,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV PATH="/mera-env/bin:${PATH}"
 
 WORKDIR /app
-COPY main.py .
+COPY main.py live_audio.py yamnet_utils.py whisper_utils.py ./
+COPY config ./config
 
 EXPOSE 8084
 CMD ["python", "main.py"]

@@ -12,6 +12,7 @@ For YAMNet:
 from __future__ import annotations
 
 import queue
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -114,3 +115,75 @@ class LiveAudioInput:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self.stop()
+
+
+class AudioHub:
+    """Own a single LiveAudioInput and fan its hops out to any number of
+    subscribers, so multiple live engines (e.g. YAMNet and Whisper) can share
+    one physical microphone stream instead of each opening their own.
+    """
+
+    def __init__(self, settings: AudioSettings) -> None:
+        self.settings = settings
+        self._microphone = LiveAudioInput(settings)
+        self._subscribers: list[queue.Queue] = []
+        self._subscribers_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+
+    @property
+    def dropped_chunks(self) -> int:
+        return self._microphone.dropped_chunks
+
+    def subscribe(self, queue_size: int = 50) -> "queue.Queue[np.ndarray]":
+        """Return a new queue that receives every hop captured from now on."""
+        subscriber: queue.Queue[np.ndarray] = queue.Queue(maxsize=queue_size)
+        with self._subscribers_lock:
+            self._subscribers.append(subscriber)
+        return subscriber
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+
+        self._microphone.start()
+        self._stop_event.clear()
+
+        self._thread = threading.Thread(
+            target=self._pump,
+            name="audio-hub-pump",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _pump(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                hop = self._microphone.read_hop(timeout=1.0)
+            except TimeoutError:
+                continue
+
+            with self._subscribers_lock:
+                subscribers = list(self._subscribers)
+
+            for subscriber in subscribers:
+                try:
+                    subscriber.put_nowait(hop)
+                except queue.Full:
+                    try:
+                        subscriber.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        subscriber.put_nowait(hop)
+                    except queue.Full:
+                        pass
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+        self._thread = None
+        self._microphone.stop()

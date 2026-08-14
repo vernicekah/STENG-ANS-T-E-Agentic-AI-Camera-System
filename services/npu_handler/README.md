@@ -45,10 +45,21 @@ Set via environment variables:
 | `VIDEOMAE_MODEL_PATH` | `/app/models/videomae` | VideoMAE MERA deployment dir |
 | `VIDEOMAE_CLASSES_PATH` | `/app/models/videomae/classes.txt` | Newline-separated class labels |
 | `VIDEOMAE_TARGET` / `VIDEOMAE_DEVICE` | `ip` / `sakura2` | MERA target/device for VideoMAE |
+| `YAMNET_MODEL_PATH` | `/app/models/yamnet` | YAMNet TensorFlow SavedModel dir |
+| `YAMNET_CLASS_MAP_PATH` | `/app/models/yamnet_class_map.csv` | YAMNet class-name CSV |
+| `YAMNET_LOOKUP_PATH` | `/app/config/audio_lookup.yaml` | Class → category/priority lookup |
+| `YAMNET_CONFIG_PATH` | `/app/config/live_config.yaml` | Live-inference tuning (windowing, thresholds, `whisper` section) |
+| `WHISPER_MODEL_PATH` | `/app/models/deploy_whisper_base_en` | Compiled Whisper MERA deployment dir |
+| `WHISPER_TARGET` / `WHISPER_DEVICE` | `ip` / `sakura2` | MERA target/device for Whisper |
+| `WHISPER_DEVICE_IDS` | unset | Optional comma-separated MERA device IDs |
+| `WHISPER_FLAGS` | `multi=False` | `flags_to_dict` string; set `multi=True,language=...` for multilingual generation |
+| `WHISPER_CONFIG_PATH` | `/app/config/live_config.yaml` | Reads the same file's `whisper` section for segment timing |
+| `WHISPER_WARMUP` / `WHISPER_WARMUP_DURATION_S` | `true` / `1.0` | Run a silent warm-up inference on load |
 
 If a model path doesn't exist, that engine runs in **placeholder mode**
 (returns `{"mode": "placeholder", ...}` with basic image stats) instead of
-failing to start.
+failing to start. YAMNet and Whisper instead log a message and simply don't
+start their live loop.
 
 ## API
 
@@ -134,6 +145,63 @@ Response:
 If fewer than 16 frames are sent, the response is
 `{"mode": "insufficient_frames", "outputs": {"frames_received": N, "frames_needed": 16}}`
 instead.
+
+### `GET /audio/yamnet`
+
+Polls the latest decision from YAMNet's live background loop, which
+continuously classifies microphone audio shared through one `AudioHub`
+(see below). Each decision aggregates the last few classifier windows and
+checks them against `audio_lookup.yaml`'s per-category priority thresholds.
+
+Response:
+```json
+{
+  "status": "running",
+  "mode": "live_yamnet",
+  "decision_number": 42,
+  "speech_detected": true,
+  "call_whisper": true,
+  "high_priority_detected": false,
+  "detections": [{"class_name": "Speech", "score": 0.81, "category": "human_speech", "priority": "P2"}],
+  "inference_ms": 12.4,
+  "timestamp": 1755000000.0
+}
+```
+
+### `GET /audio/whisper`
+
+Polls the latest transcription from Whisper's live background loop.
+YAMNet and Whisper subscribe to the same `AudioHub`-owned microphone stream
+(one physical device, no duplicate capture) rather than each opening their
+own. Whisper doesn't run continuously: whenever YAMNet flags
+`human_speech`, `YamnetEngine.on_speech_detected` calls
+`WhisperEngine.notify_speech_detected()`, which opens a segment. The
+segment is seeded with `whisper.pre_roll_s` seconds of audio buffered
+*before* the trigger, keeps extending for as long as YAMNet keeps
+reporting speech, and is closed and transcribed once `whisper.post_roll_s`
+seconds pass with no further speech detections (or `whisper.max_segment_s`
+is hit, as a safety cap) — so the transcribed clip includes a few seconds
+of context on both sides of the detected speech. All of this is tuned in
+`config/live_config.yaml`'s `whisper` section.
+
+Response:
+```json
+{
+  "status": "running",
+  "mode": "live_whisper",
+  "segment_number": 7,
+  "duration_s": 4.32,
+  "audio_level": 0.041,
+  "transcript": "there is smoke coming from the second floor",
+  "inference_ms": 610.2,
+  "timestamp": 1755000002.0
+}
+```
+`status` is `"waiting_for_speech"` before the first segment, `"skipped_silence"`
+if a closed segment didn't clear `whisper.minimum_audio_level`, or `"error"`
+with a `message` field if transcription failed. Keyword/urgency
+classification of `transcript` happens downstream (e.g. a DistilBERT
+classifier), not in this service.
 
 ### Error responses
 

@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import queue
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -13,13 +14,15 @@ import onnxruntime as ort
 
 from PIL import Image
 from tokenizers import Tokenizer
+from transformers import AutoFeatureExtractor, AutoTokenizer
 
 import mera
+from mera_models.hf.auto import load_auto_model, load_auto_pipeline
 from mera_models.utils import flags_to_dict, get_target, get_device_target, set_seeds
 
 from collections import deque
 import tensorflow as tf
-from live_audio import AudioSettings, LiveAudioInput
+from live_audio import AudioHub, AudioSettings
 from yamnet_utils import (
     Detection,
     find_detections,
@@ -29,6 +32,7 @@ from yamnet_utils import (
     validate_aggregation_methods,
     validate_lookup_classes,
 )
+from whisper_utils import audio_level, load_whisper_settings, parse_device_ids
 
 
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
@@ -53,6 +57,15 @@ YAMNET_MODEL_PATH = os.environ.get("YAMNET_MODEL_PATH","/app/models/yamnet",)
 YAMNET_CLASS_MAP_PATH = os.environ.get("YAMNET_CLASS_MAP_PATH","/app/models/yamnet_class_map.csv",)
 YAMNET_LOOKUP_PATH = os.environ.get("YAMNET_LOOKUP_PATH","/app/config/audio_lookup.yaml",)
 YAMNET_CONFIG_PATH = os.environ.get("YAMNET_CONFIG_PATH","/app/config/live_config.yaml",)
+
+WHISPER_MODEL_PATH = os.environ.get("WHISPER_MODEL_PATH", "/app/models/deploy_whisper_base_en")
+WHISPER_TARGET = os.environ.get("WHISPER_TARGET", "ip")
+WHISPER_DEVICE = os.environ.get("WHISPER_DEVICE", "sakura2")
+WHISPER_DEVICE_IDS = os.environ.get("WHISPER_DEVICE_IDS")
+WHISPER_FLAGS = os.environ.get("WHISPER_FLAGS", "multi=False")
+WHISPER_CONFIG_PATH = os.environ.get("WHISPER_CONFIG_PATH", "/app/config/live_config.yaml")
+WHISPER_WARMUP = os.environ.get("WHISPER_WARMUP", "true").lower() != "false"
+WHISPER_WARMUP_DURATION_S = float(os.environ.get("WHISPER_WARMUP_DURATION_S", "1.0"))
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -672,17 +685,25 @@ class YamnetEngine(LiveAudioBackend):
         class_map_path: str,
         lookup_path: str,
         config_path: str,
+        on_speech_detected=None,
     ):
         self.model_path = Path(model_path)
         self.class_map_path = Path(class_map_path)
         self.lookup_path = Path(lookup_path)
         self.config_path = Path(config_path)
 
+        # Called (no args) whenever a decision flags human_speech, so
+        # WhisperEngine can start/extend a transcription segment without
+        # YamnetEngine needing to know anything about Whisper.
+        self.on_speech_detected = on_speech_detected
+
         self.model = None
         self.class_names: list[str] = []
         self.class_lookup = {}
 
         self.audio_settings: AudioSettings | None = None
+        self.audio_hub: AudioHub | None = None
+        self._audio_queue: queue.Queue[np.ndarray] | None = None
 
         self.window_samples = 0
         self.hops_per_window = 0
@@ -888,6 +909,9 @@ class YamnetEngine(LiveAudioBackend):
         if self.is_running:
             return
 
+        if self.audio_hub is None or self._audio_queue is None:
+            raise RuntimeError("YAMNet has no shared AudioHub attached.")
+
         self._stop_event.clear()
 
         self._thread = threading.Thread(
@@ -899,6 +923,14 @@ class YamnetEngine(LiveAudioBackend):
         self._thread.start()
 
         print("[npu_handler] live YAMNet started")
+
+    def attach_audio_hub(self, audio_hub: AudioHub) -> None:
+        if self.is_running:
+            raise RuntimeError("Cannot replace YAMNet's AudioHub while it is running.")
+        if self.audio_settings != audio_hub.settings:
+            raise ValueError("YAMNet and AudioHub audio settings do not match.")
+        self.audio_hub = audio_hub
+        self._audio_queue = audio_hub.subscribe()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -913,7 +945,7 @@ class YamnetEngine(LiveAudioBackend):
             return dict(self._latest_result)
 
     def _run_live_loop(self) -> None:
-        if self.audio_settings is None:
+        if self.audio_settings is None or self._audio_queue is None:
             return
 
         audio_hops: deque[np.ndarray] = deque(
@@ -929,16 +961,10 @@ class YamnetEngine(LiveAudioBackend):
         decision_number = 0
 
         try:
-            with LiveAudioInput(
-                self.audio_settings
-            ) as microphone:
-
-                while not self._stop_event.is_set():
+            while not self._stop_event.is_set():
                     try:
-                        newest_hop = microphone.read_hop(
-                            timeout=1.0
-                        )
-                    except TimeoutError:
+                        newest_hop = self._audio_queue.get(timeout=1.0)
+                    except queue.Empty:
                         continue
 
                     audio_hops.append(newest_hop)
@@ -1013,7 +1039,7 @@ class YamnetEngine(LiveAudioBackend):
                             total_window_count
                         ),
                         dropped_chunks=(
-                            microphone.dropped_chunks
+                            self.audio_hub.dropped_chunks
                         ),
                     )
 
@@ -1036,6 +1062,12 @@ class YamnetEngine(LiveAudioBackend):
 
                         decision_scores.clear()
                         decision_scores.extend(retained)
+
+                    if latest_result["speech_detected"] and self.on_speech_detected:
+                        try:
+                            self.on_speech_detected()
+                        except Exception as exc:
+                            print(f"[npu_handler] speech callback error: {exc}")
 
         except Exception as exc:
             with self._result_lock:
@@ -1092,6 +1124,245 @@ class YamnetEngine(LiveAudioBackend):
             "timestamp": time.time(),
         }
 
+
+class WhisperEngine(LiveAudioBackend):
+    """Transcribe speech segments selected by YAMNet from shared live audio."""
+
+    def __init__(
+        self,
+        model_path: str,
+        config_path: str,
+        target: str = "ip",
+        device: str = "sakura2",
+        device_ids: str | None = None,
+        model_flags: str = "multi=False",
+        warmup: bool = True,
+        warmup_duration_s: float = 1.0,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.config_path = Path(config_path)
+        self.target = target
+        self.device = device
+        self.device_ids = parse_device_ids(device_ids)
+        self.model_flags = model_flags
+
+        self.pipeline = None
+        self.generate_kwargs: dict[str, str] = {}
+        self.audio_settings: AudioSettings | None = None
+        self.audio_hub: AudioHub | None = None
+        self._audio_queue: queue.Queue[np.ndarray] | None = None
+
+        self.pre_roll_s = 2.0
+        self.post_roll_s = 1.5
+        self.max_segment_s = 20.0
+        self.min_segment_s = 1.0
+        self.minimum_audio_level = 0.01
+
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._speech_lock = threading.Lock()
+        self._last_speech_at: float | None = None
+        self._result_lock = threading.Lock()
+        self._segment_number = 0
+        self._latest_result = {
+            "status": "starting",
+            "mode": "live_whisper",
+            "transcript": "",
+        }
+
+        self._load(warmup=warmup, warmup_duration_s=warmup_duration_s)
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.pipeline is not None
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _load(self, warmup: bool, warmup_duration_s: float) -> None:
+        settings = load_whisper_settings(self.config_path)
+
+        self.audio_settings = settings["audio_settings"]
+        self.pre_roll_s = settings["pre_roll_s"]
+        self.post_roll_s = settings["post_roll_s"]
+        self.max_segment_s = settings["max_segment_s"]
+        self.min_segment_s = settings["min_segment_s"]
+        self.minimum_audio_level = settings["minimum_audio_level"]
+
+        sample_rate = self.audio_settings.sample_rate
+
+        if not self.model_path.exists():
+            print(f"[npu_handler] no Whisper model at {self.model_path}")
+            return
+
+        print(f"[npu_handler] loading Whisper from {self.model_path}")
+        predictor = load_auto_model(
+            model_id=str(self.model_path.resolve()),
+            runtime="mera",
+            task="automatic-speech-recognition",
+            target=self.target,
+            device_target=self.device,
+            device_ids=self.device_ids,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(str(self.model_path))
+        feature_extractor = AutoFeatureExtractor.from_pretrained(str(self.model_path))
+        pipeline_class = load_auto_pipeline("mera")
+        self.pipeline = pipeline_class(
+            task="automatic-speech-recognition",
+            model=predictor,
+            feature_extractor=feature_extractor,
+            tokenizer=tokenizer,
+            return_timestamps=True,
+        )
+
+        flags = flags_to_dict(self.model_flags)
+        if str(flags.get("multi", "True")).lower() != "false":
+            self.generate_kwargs = {
+                "language": str(flags.get("language", "english")),
+                "task": "transcribe",
+            }
+
+        if warmup and warmup_duration_s > 0:
+            try:
+                self._transcribe(
+                    np.zeros(round(sample_rate * warmup_duration_s), dtype=np.float32)
+                )
+            except Exception as exc:
+                print(f"[npu_handler] Whisper warm-up warning: {exc}")
+        print("[npu_handler] Whisper loaded")
+
+    def attach_audio_hub(self, audio_hub: AudioHub) -> None:
+        if self.is_running:
+            raise RuntimeError("Cannot replace Whisper's AudioHub while it is running.")
+        if self.audio_settings != audio_hub.settings:
+            raise ValueError("Whisper and AudioHub audio settings do not match.")
+        self.audio_hub = audio_hub
+        self._audio_queue = audio_hub.subscribe()
+
+    def notify_speech_detected(self) -> None:
+        with self._speech_lock:
+            self._last_speech_at = time.monotonic()
+
+    def start(self) -> None:
+        if not self.is_loaded:
+            print("[npu_handler] Whisper not loaded; live transcription will not start")
+            return
+        if self.is_running:
+            return
+        if self.audio_hub is None or self._audio_queue is None:
+            raise RuntimeError("Whisper has no shared AudioHub attached.")
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_live_loop,
+            name="whisper-live-inference",
+            daemon=True,
+        )
+        with self._result_lock:
+            self._latest_result = {
+                "status": "waiting_for_speech",
+                "mode": "live_whisper",
+                "transcript": "",
+                "timestamp": time.time(),
+            }
+        self._thread.start()
+        print("[npu_handler] live Whisper started")
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+        self._thread = None
+
+    def get_latest_result(self) -> dict:
+        with self._result_lock:
+            return dict(self._latest_result)
+
+    def _transcribe(self, audio: np.ndarray) -> str:
+        if self.pipeline is None:
+            raise RuntimeError("Whisper pipeline is not loaded.")
+        result = self.pipeline(audio.astype(np.float32), generate_kwargs=self.generate_kwargs)
+        if not isinstance(result, dict):
+            raise RuntimeError("Whisper returned an unexpected result format.")
+        return str(result.get("text", "")).strip()
+
+    def _run_live_loop(self) -> None:
+        if self.audio_settings is None or self._audio_queue is None:
+            return
+
+        hop_s = self.audio_settings.hop_seconds
+        pre_roll: deque[np.ndarray] = deque(maxlen=max(1, round(self.pre_roll_s / hop_s)))
+        segment: list[np.ndarray] = []
+
+        while not self._stop_event.is_set():
+            try:
+                hop = self._audio_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+
+            now = time.monotonic()
+            with self._speech_lock:
+                last_speech_at = self._last_speech_at
+
+            speech_active = (
+                last_speech_at is not None
+                and now - last_speech_at <= self.post_roll_s
+            )
+            if not segment and speech_active:
+                segment = list(pre_roll)
+
+            if segment:
+                segment.append(hop)
+                duration_s = len(segment) * hop_s
+                should_finalize = (
+                    duration_s >= self.max_segment_s
+                    or (not speech_active and duration_s >= self.min_segment_s)
+                )
+                if should_finalize:
+                    self._finalize_segment(segment, duration_s)
+                    segment = []
+                    with self._speech_lock:
+                        if self._last_speech_at == last_speech_at:
+                            self._last_speech_at = None
+                    pre_roll.clear()
+                    continue
+
+            if not segment:
+                pre_roll.append(hop)
+
+        if segment and len(segment) * hop_s >= self.min_segment_s:
+            self._finalize_segment(segment, len(segment) * hop_s)
+
+    def _finalize_segment(self, chunks: list[np.ndarray], duration_s: float) -> None:
+        audio = np.concatenate(chunks).astype(np.float32)
+        level = audio_level(audio)
+        self._segment_number += 1
+        base_result = {
+            "mode": "live_whisper",
+            "segment_number": self._segment_number,
+            "duration_s": duration_s,
+            "audio_level": level,
+            "timestamp": time.time(),
+        }
+        if level < self.minimum_audio_level:
+            result = {**base_result, "status": "skipped_silence", "transcript": ""}
+        else:
+            started = time.perf_counter()
+            try:
+                transcript = self._transcribe(audio)
+                result = {
+                    **base_result,
+                    "status": "running",
+                    "transcript": transcript,
+                    "inference_ms": (time.perf_counter() - started) * 1000,
+                }
+                print(f"[npu_handler] Whisper transcript: {transcript}")
+            except Exception as exc:
+                result = {**base_result, "status": "error", "message": str(exc), "transcript": ""}
+                print(f"[npu_handler] Whisper error: {exc}")
+        with self._result_lock:
+            self._latest_result = result
+
 # audio model 
 yamnet_engine = YamnetEngine(
     model_path=YAMNET_MODEL_PATH,
@@ -1099,6 +1370,29 @@ yamnet_engine = YamnetEngine(
     lookup_path=YAMNET_LOOKUP_PATH,
     config_path=YAMNET_CONFIG_PATH,
 )
+
+whisper_engine = WhisperEngine(
+    model_path=WHISPER_MODEL_PATH,
+    config_path=WHISPER_CONFIG_PATH,
+    target=WHISPER_TARGET,
+    device=WHISPER_DEVICE,
+    device_ids=WHISPER_DEVICE_IDS,
+    model_flags=WHISPER_FLAGS,
+    warmup=WHISPER_WARMUP,
+    warmup_duration_s=WHISPER_WARMUP_DURATION_S,
+)
+
+# Both consumers subscribe before capture starts, ensuring they receive the
+# same microphone hops and never contend for the physical input device.
+audio_settings = yamnet_engine.audio_settings or whisper_engine.audio_settings
+audio_hub = AudioHub(audio_settings) if audio_settings is not None else None
+if audio_hub is not None:
+    if yamnet_engine.is_loaded:
+        yamnet_engine.attach_audio_hub(audio_hub)
+    if whisper_engine.is_loaded:
+        whisper_engine.attach_audio_hub(audio_hub)
+
+yamnet_engine.on_speech_detected = whisper_engine.notify_speech_detected
 
 # image model
 engines: dict[str, InferenceBackend] = {
@@ -1124,6 +1418,7 @@ engines: dict[str, InferenceBackend] = {
 # route just reports whatever the background thread most recently decided.
 live_engines: dict[str, LiveAudioBackend] = {
     "/audio/yamnet": yamnet_engine,
+    "/audio/whisper": whisper_engine,
 }
 
 
@@ -1220,12 +1515,23 @@ def main():
     for engine in live_engines.values():
         engine.start()
 
+    if audio_hub is not None and any(engine.is_loaded for engine in live_engines.values()):
+        audio_hub.start()
+
     server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
-        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, GET /audio/yamnet)"
+        "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, "
+        "GET /audio/yamnet, GET /audio/whisper)"
     )
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        for engine in live_engines.values():
+            engine.stop()
+        if audio_hub is not None:
+            audio_hub.stop()
 
 
 if __name__ == "__main__":
