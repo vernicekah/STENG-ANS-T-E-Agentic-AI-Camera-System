@@ -55,6 +55,10 @@ Set via environment variables:
 | `WHISPER_FLAGS` | `multi=False` | `flags_to_dict` string; set `multi=True,language=...` for multilingual generation |
 | `WHISPER_CONFIG_PATH` | `/app/config/live_config.yaml` | Reads the same file's `whisper` section for segment timing |
 | `WHISPER_WARMUP` / `WHISPER_WARMUP_DURATION_S` | `true` / `1.0` | Run a silent warm-up inference on load |
+| `DISTILBERT_MODEL_PATH` | `/app/models/distilbert-finetuned` | Fine-tuned DistilBERT classifier dir |
+| `DISTILBERT_MAX_LENGTH` | `128` | Tokenizer truncation length |
+| `DISTILBERT_ALERT_THRESHOLD` | `0.80` | Minimum confidence (on a non-`normal` label) to set `should_alert` |
+| `DISTILBERT_DEVICE` | unset (auto: cuda if available, else cpu) | Torch device override |
 
 If a model path doesn't exist, that engine runs in **placeholder mode**
 (returns `{"mode": "placeholder", ...}` with basic image stats) instead of
@@ -184,6 +188,12 @@ is hit, as a safety cap) — so the transcribed clip includes a few seconds
 of context on both sides of the detected speech. All of this is tuned in
 `config/live_config.yaml`'s `whisper` section.
 
+If `DISTILBERT_MODEL_PATH` points to a fine-tuned model (ported into
+`distilbert_utils.py` from the sibling `DistilBERT` project, so no
+cross-repo import at runtime -- only its trained model directory needs to
+be mounted), every non-empty transcript is classified automatically,
+in-process, right after Whisper produces it -- no separate call needed.
+
 Response:
 ```json
 {
@@ -194,14 +204,23 @@ Response:
   "audio_level": 0.041,
   "transcript": "there is smoke coming from the second floor",
   "inference_ms": 610.2,
+  "classification": {
+    "text": "there is smoke coming from the second floor",
+    "label": "fire",
+    "confidence": 0.93,
+    "scores": {"fire": 0.93, "normal": 0.04, "hazard_report": 0.02, "...": 0.01},
+    "device": "cpu",
+    "alert_threshold": 0.8,
+    "should_alert": true
+  },
   "timestamp": 1755000002.0
 }
 ```
 `status` is `"waiting_for_speech"` before the first segment, `"skipped_silence"`
 if a closed segment didn't clear `whisper.minimum_audio_level`, or `"error"`
-with a `message` field if transcription failed. Keyword/urgency
-classification of `transcript` happens downstream (e.g. a DistilBERT
-classifier), not in this service.
+with a `message` field if transcription failed. `classification` is omitted
+if `DISTILBERT_MODEL_PATH` wasn't mounted, and becomes
+`{"status": "error", "message": "..."}` if classification itself raised.
 
 ### Error responses
 

@@ -33,6 +33,7 @@ from yamnet_utils import (
     validate_lookup_classes,
 )
 from whisper_utils import audio_level, load_whisper_settings, parse_device_ids
+from distilbert_utils import DistilBertTextClassifier
 
 
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
@@ -66,6 +67,11 @@ WHISPER_FLAGS = os.environ.get("WHISPER_FLAGS", "multi=False")
 WHISPER_CONFIG_PATH = os.environ.get("WHISPER_CONFIG_PATH", "/app/config/live_config.yaml")
 WHISPER_WARMUP = os.environ.get("WHISPER_WARMUP", "true").lower() != "false"
 WHISPER_WARMUP_DURATION_S = float(os.environ.get("WHISPER_WARMUP_DURATION_S", "1.0"))
+
+DISTILBERT_MODEL_PATH = os.environ.get("DISTILBERT_MODEL_PATH", "/app/models/distilbert-finetuned")
+DISTILBERT_MAX_LENGTH = int(os.environ.get("DISTILBERT_MAX_LENGTH", "128"))
+DISTILBERT_ALERT_THRESHOLD = float(os.environ.get("DISTILBERT_ALERT_THRESHOLD", "0.80"))
+DISTILBERT_DEVICE = os.environ.get("DISTILBERT_DEVICE")
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -1138,6 +1144,8 @@ class WhisperEngine(LiveAudioBackend):
         model_flags: str = "multi=False",
         warmup: bool = True,
         warmup_duration_s: float = 1.0,
+        classifier: DistilBertTextClassifier | None = None,
+        alert_threshold: float = 0.80,
     ) -> None:
         self.model_path = Path(model_path)
         self.config_path = Path(config_path)
@@ -1145,6 +1153,12 @@ class WhisperEngine(LiveAudioBackend):
         self.device = device
         self.device_ids = parse_device_ids(device_ids)
         self.model_flags = model_flags
+
+        # Runs automatically on every finalized transcript below, in-process
+        # -- no HTTP hop. None if DISTILBERT_MODEL_PATH wasn't mounted, in
+        # which case segments are returned without a "classification" field.
+        self.classifier = classifier
+        self.alert_threshold = alert_threshold
 
         self.pipeline = None
         self.generate_kwargs: dict[str, str] = {}
@@ -1357,11 +1371,28 @@ class WhisperEngine(LiveAudioBackend):
                     "inference_ms": (time.perf_counter() - started) * 1000,
                 }
                 print(f"[npu_handler] Whisper transcript: {transcript}")
+
+                if transcript and self.classifier is not None:
+                    result["classification"] = self._classify(transcript)
             except Exception as exc:
                 result = {**base_result, "status": "error", "message": str(exc), "transcript": ""}
                 print(f"[npu_handler] Whisper error: {exc}")
         with self._result_lock:
             self._latest_result = result
+
+    def _classify(self, transcript: str) -> dict:
+        try:
+            classification = self.classifier.predict(transcript)
+        except Exception as exc:
+            print(f"[npu_handler] DistilBERT classification error: {exc}")
+            return {"status": "error", "message": str(exc)}
+
+        classification["alert_threshold"] = self.alert_threshold
+        classification["should_alert"] = (
+            classification["label"] != "normal"
+            and classification["confidence"] >= self.alert_threshold
+        )
+        return classification
 
 # audio model 
 yamnet_engine = YamnetEngine(
@@ -1370,6 +1401,17 @@ yamnet_engine = YamnetEngine(
     lookup_path=YAMNET_LOOKUP_PATH,
     config_path=YAMNET_CONFIG_PATH,
 )
+
+try:
+    distilbert_classifier = DistilBertTextClassifier(
+        model_dir=DISTILBERT_MODEL_PATH,
+        max_length=DISTILBERT_MAX_LENGTH,
+        device=DISTILBERT_DEVICE,
+    )
+    print(f"[npu_handler] loaded DistilBERT classifier from {DISTILBERT_MODEL_PATH}")
+except FileNotFoundError:
+    distilbert_classifier = None
+    print(f"[npu_handler] no DistilBERT model at {DISTILBERT_MODEL_PATH}, transcripts won't be classified")
 
 whisper_engine = WhisperEngine(
     model_path=WHISPER_MODEL_PATH,
@@ -1380,6 +1422,8 @@ whisper_engine = WhisperEngine(
     model_flags=WHISPER_FLAGS,
     warmup=WHISPER_WARMUP,
     warmup_duration_s=WHISPER_WARMUP_DURATION_S,
+    classifier=distilbert_classifier,
+    alert_threshold=DISTILBERT_ALERT_THRESHOLD,
 )
 
 # Both consumers subscribe before capture starts, ensuring they receive the

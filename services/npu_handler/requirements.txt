@@ -7,3 +7,4 @@ tensorflow==2.21.0
 sounddevice>=0.4.6
 PyYAML==6.0.3
 transformers==4.46.3
+torch>=2.2
