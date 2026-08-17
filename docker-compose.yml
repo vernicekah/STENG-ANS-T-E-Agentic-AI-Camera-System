@@ -76,6 +76,11 @@ services:
       # LLM call, so no API key needed here
       NPU_HANDLER_BASE_URL: ${NPU_HANDLER_BASE_URL:-http://npu_handler:8084}
       SERVICE_PORT: 8083
+      # startup domain (street/construction/road, see DOMAIN_ROUTING in
+      # main.py) -- normally switched live via a message on agent.domain,
+      # but that needs a reachable Kafka broker; this env var picks the
+      # starting domain without one, for local testing
+      AGENT_DOMAIN: ${AGENT_DOMAIN:-street}
     restart: unless-stopped
 
   npu_handler:

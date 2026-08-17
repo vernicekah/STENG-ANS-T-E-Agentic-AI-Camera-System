@@ -40,46 +40,63 @@ SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8083"))
 # which npu_handler engine gets a second look at the flagged frame, paired
 # with the reason -- both surfaced together in the "decide" step of the
 # chain-of-thought log below (see publish_activity / /activity/stream).
-# One table per deployment domain, since what's worth a second look (and
-# with what engine) differs by site:
-#   street -- the original general-purpose table. fight/shoot/throw are
+# videomaeV2's checkpoint is the 8-class arson/explosion/fall/fight/normal/
+# roadaccidents/run/shoot set ("throw" was in the previous 5-class
+# checkpoint and is gone; "normal" is the no-event class and isn't routed
+# anywhere). One table per deployment domain, since what's worth a second
+# look (and with what engine) differs by site:
+#   street -- the original general-purpose table. fight/shoot are
 #     weapon-adjacent, so yoloe's default classes (knife/gun/person)
-#     corroborate or locate what's in frame; fall has no object class, so
-#     a free-form VQA description (internvl) fits better than a fixed
-#     detector; run is the least visually distinctive class, so fusion's
-#     DINOv3-augmented detector is a deliberately different second opinion.
+#     corroborate or locate what's in frame; fall/arson/explosion have no
+#     object class, so a free-form VQA description (internvl) fits better
+#     than a fixed detector; street's yoloe classes have no vehicle
+#     entries, so roadaccidents also goes to internvl; run is the least
+#     visually distinctive class, so fusion's DINOv3-augmented detector is
+#     a deliberately different second opinion.
 #   construction -- fall is the priority (fall-from-height / struck-by, not
-#     a scuffle), so it gets internvl's free-form description; run near
-#     machinery/site hazards is worth a yoloe pass to see what's in frame
-#     rather than fusion's more general-purpose second opinion.
-#   road -- fall reads as a possible pedestrian/vehicle collision, still
-#     routed to internvl for the same "no object class fits" reason; run
-#     (a pedestrian entering the roadway) keeps fusion's second opinion
-#     since it's the same "least distinctive" case as the street domain.
+#     a scuffle), so it gets internvl's free-form description, same as
+#     arson/explosion (fire/blast hazards, no object class) and
+#     roadaccidents (construction's yoloe classes have no vehicles either);
+#     run near machinery/site hazards is worth a yoloe pass to see what's
+#     actually in frame rather than fusion's more general-purpose second
+#     opinion.
+#   road -- fall/arson/explosion keep the "no object class fits" internvl
+#     routing; roadaccidents is the one place a vehicle detector actually
+#     helps, since road's yoloe classes include car/truck/motorcycle/
+#     bicycle/bus; run (a pedestrian entering the roadway) keeps fusion's
+#     second opinion since it's the same "least distinctive" case as the
+#     street domain.
 DOMAIN_ROUTING = {
     "street": {
         "fight": ("/infer/yoloe", "weapon-adjacent; yoloe's default classes (knife/gun/person) can corroborate or locate what's in frame"),
         "shoot": ("/infer/yoloe", "weapon-adjacent; yoloe's default classes (knife/gun/person) can corroborate or locate what's in frame"),
-        "throw": ("/infer/yoloe", "weapon-adjacent; yoloe's default classes (knife/gun/person) can corroborate or locate what's in frame"),
         "fall": ("/infer/internvl", 'no object class captures "person on the ground"; free-form VQA fits better than a fixed detector'),
+        "arson": ("/infer/internvl", "no object class captures fire/burning; free-form VQA fits better than a fixed detector"),
+        "explosion": ("/infer/internvl", "no object class captures a blast; free-form VQA fits better than a fixed detector"),
+        "roadaccidents": ("/infer/internvl", "street's yoloe classes have no vehicles to corroborate with; free-form VQA over a fixed detector"),
         "run": ("/infer/fusion", "least visually distinctive class; DINOv3-augmented detector is a deliberately different second opinion"),
     },
     "construction": {
         "fight": ("/infer/yoloe", "weapon-adjacent; yoloe's default classes (knife/gun/person) can corroborate or locate what's in frame"),
         "shoot": ("/infer/yoloe", "weapon-adjacent; yoloe's default classes (knife/gun/person) can corroborate or locate what's in frame"),
-        "throw": ("/infer/yoloe", "weapon-adjacent; yoloe's default classes (knife/gun/person) can corroborate or locate what's in frame"),
         "fall": ("/infer/internvl", "fall-from-height / struck-by on a construction site; free-form VQA over a fixed detector"),
+        "arson": ("/infer/internvl", "fire hazard on a construction site; free-form VQA over a fixed detector"),
+        "explosion": ("/infer/internvl", "blast hazard on a construction site; free-form VQA over a fixed detector"),
+        "roadaccidents": ("/infer/internvl", "construction's yoloe classes have no vehicles to corroborate with; free-form VQA over a fixed detector"),
         "run": ("/infer/yoloe", "running near equipment/site hazards; check what's actually in frame"),
     },
     "road": {
         "fight": ("/infer/yoloe", "weapon-adjacent; yoloe's default classes (knife/gun/person) can corroborate or locate what's in frame"),
         "shoot": ("/infer/yoloe", "weapon-adjacent; yoloe's default classes (knife/gun/person) can corroborate or locate what's in frame"),
-        "throw": ("/infer/yoloe", "weapon-adjacent, e.g. an object thrown at traffic"),
         "fall": ("/infer/internvl", "possible pedestrian/vehicle collision; free-form VQA over a fixed detector"),
+        "arson": ("/infer/internvl", "no object class captures fire/burning; free-form VQA fits better than a fixed detector"),
+        "explosion": ("/infer/internvl", "no object class captures a blast; free-form VQA fits better than a fixed detector"),
+        "roadaccidents": ("/infer/yoloe", "road's yoloe classes include car/truck/motorcycle/bicycle/bus, a direct corroboration for a vehicle collision"),
         "run": ("/infer/fusion", "pedestrian entering the roadway; DINOv3-augmented detector as a second opinion"),
     },
 }
 DEFAULT_DOMAIN = "street"
+STARTUP_DOMAIN = os.environ.get("AGENT_DOMAIN", DEFAULT_DOMAIN)
 DEFAULT_ROUTE = ("/infer/yoloe", "event_type outside this domain's known vocabulary; defaulting to yoloe")
 
 # Domain-specific parameters merged into the npu_handler call itself, on top
@@ -106,7 +123,9 @@ _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
 
 _domain_lock = threading.Lock()
-_domain = DEFAULT_DOMAIN
+_domain = STARTUP_DOMAIN if STARTUP_DOMAIN in DOMAIN_ROUTING else DEFAULT_DOMAIN
+if STARTUP_DOMAIN not in DOMAIN_ROUTING:
+    print(f"[ai_agent] AGENT_DOMAIN={STARTUP_DOMAIN!r} not recognized (known: {sorted(DOMAIN_ROUTING)}), defaulting to {DEFAULT_DOMAIN!r}")
 
 
 def get_domain() -> str:
@@ -329,6 +348,14 @@ def consumer_loop():
     and leave ai_agent running but doing nothing, forever, with no sign of
     it in /health.
     """
+    # Only an HTTP call to npu_handler, no Kafka involved -- do this first,
+    # not gated behind the connect loop below, so the starting domain's
+    # yoloe classes reach npu_handler immediately even when Kafka is
+    # unreachable (found by testing with AGENT_DOMAIN=construction against
+    # an unreachable broker: the push never ran because it was sitting
+    # after an infinite Kafka-connect retry loop).
+    push_yoloe_classes(get_domain())
+
     backoff = 5
     consumer = producer = None
     while consumer is None and not _shutdown_event.is_set():
@@ -345,7 +372,6 @@ def consumer_loop():
 
     print(f"[ai_agent] consuming '{EVENTS_TOPIC}' + '{AGENT_DOMAIN_TOPIC}', publishing to '{RESULTS_TOPIC}', domain={get_domain()}")
     set_status("running", domain=get_domain())
-    push_yoloe_classes(get_domain())  # sync npu_handler's yoloe classes to the starting domain
 
     while not _shutdown_event.is_set():
         try:

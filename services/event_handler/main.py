@@ -309,7 +309,7 @@ _shutdown_event = threading.Event()
 def determine_event_type(kind, videomae_result, xclip_result, yamnet_result):
     """Determine the event type for a clip from the two action-recognition
     engines' results, falling back to audio when neither has one. videomae is
-    the fine-tuned classifier (closed 5-class vocabulary matching this
+    the fine-tuned classifier (closed 8-class vocabulary matching this
     project's threat prompts) so it wins when it loaded a real model; xclip
     (zero-shot, no training needed to add/change classes) is next; yamnet
     (audio) only wins when the clip had no usable video-based verdict at all,

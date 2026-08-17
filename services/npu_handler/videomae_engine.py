@@ -1,8 +1,9 @@
 """
 VideoMAE action-recognition engine for the /infer/videomae route.
 
-This is "videomaeV2" -- a plain torch.onnx.export of the fine-tuned 5-class
-(fall/fight/run/shoot/throw) checkpoint, keeping VideoMAE's original Conv3d
+This is "videomaeV2" -- a plain torch.onnx.export (see models/videomaeV2/
+export_videomae_onnx.py) of the fine-tuned 8-class (arson/explosion/fall/
+fight/normal/roadaccidents/run/shoot) checkpoint, keeping VideoMAE's original Conv3d
 patch embedding (a rank-5 `pixel_values` input: batch x frames x channels x
 H x W). MERA's Sakura II compiler can only handle 4D tensors, so this model
 can't be deployed to the NPU at all -- it crashes the compiler frontend

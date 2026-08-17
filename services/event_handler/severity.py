@@ -11,11 +11,25 @@ check by name via check() without needing to import mode internals directly.
 HELMET_ALIASES = {"helmet", "hard hat", "hardhat", "safety helmet", "hard-hat"}
 VEST_ALIASES = {"vest", "safety vest", "hi-vis vest", "hi vis vest", "high visibility vest"}
 
+# Ground-truth review of ~/Desktop/www's 15 clips (see ppe_tracking.py, which
+# tracks people across frames and needs this same per-frame compliance
+# test) found yoloe mistaking hair for a helmet, but never above 0.55
+# confidence, while every real helmet detection reviewed scored 0.85-0.95
+# somewhere -- 0.5 was set from that. Lowered to 0.35 (with a matching
+# floor added for vest, which previously had none) to catch more real
+# detections at the cost of letting weaker hits back in; revisit against
+# fresh ground truth if false positives reappear at this threshold.
+HELMET_MIN_CONF = 0.35
+VEST_MIN_CONF = 0.35
+
 # xclip/videomae labels (event_handler's BASELINE_PROMPTS / videomae's
-# classes.json, see determine_event_type() in main.py) worth raising an
-# alert over -- shoot/throw are also in that vocabulary but aren't checked
-# here per the request that only fight/fall page out.
-ALERT_LABELS = {"fight", "fall"}
+# labels.json, see determine_event_type() in main.py) worth raising an
+# alert over -- shoot is also in that vocabulary but isn't checked here per
+# the request that only fight/fall page out. arson/explosion/roadaccidents
+# (videomaeV2's 8-class checkpoint) are serious incidents on the same tier
+# as fight/fall, so they alert too; "normal" is the no-event class and must
+# never alert.
+ALERT_LABELS = {"fight", "fall", "fire", "smoke", "arson", "explosion", "roadaccidents"}
 
 
 def _iou(box_a, box_b):
@@ -66,7 +80,51 @@ def _detections_from_yoloe_result(yoloe_result):
     return yoloe_result.get("outputs", {}).get("detections", [])
 
 
-def check_ppe(yoloe_result, helmet_aliases=HELMET_ALIASES, vest_aliases=VEST_ALIASES):
+def compute_frame_compliance(detections, helmet_aliases=HELMET_ALIASES, vest_aliases=VEST_ALIASES,
+                              helmet_min_conf=HELMET_MIN_CONF, vest_min_conf=VEST_MIN_CONF):
+    """One frame/clip's raw yoloe detections -> per-person compliance list.
+
+    The single source of truth for "does this person have a helmet and a
+    vest" -- both check_ppe (this module, single-frame/clip, no memory) and
+    ppe_tracking.py (multi-frame, tracks people across a whole clip) build on
+    this rather than each re-implementing the overlap test, so the two
+    can't silently drift apart on what counts.
+
+    Returns a list of:
+        {"bbox": [x,y,w,h], "confidence": float,
+         "has_helmet": bool, "has_vest": bool, "compliant": bool}
+    """
+    persons = [d for d in detections if str(d.get("class_name", "")).strip().lower() == "person"]
+    helmets = [
+        d for d in detections
+        if str(d.get("class_name", "")).strip().lower() in helmet_aliases
+        and d.get("confidence", 0) >= helmet_min_conf
+    ]
+    vests = [
+        d for d in detections
+        if str(d.get("class_name", "")).strip().lower() in vest_aliases
+        and d.get("confidence", 0) >= vest_min_conf
+    ]
+
+    people = []
+    for p in persons:
+        pb = p.get("bbox")
+        if pb is None:
+            continue
+        has_helmet = any(_overlaps_person(h["bbox"], pb) for h in helmets if h.get("bbox"))
+        has_vest = any(_overlaps_person(v["bbox"], pb) for v in vests if v.get("bbox"))
+        people.append({
+            "bbox": pb,
+            "confidence": p.get("confidence"),
+            "has_helmet": has_helmet,
+            "has_vest": has_vest,
+            "compliant": has_helmet and has_vest,
+        })
+    return people
+
+
+def check_ppe(yoloe_result, helmet_aliases=HELMET_ALIASES, vest_aliases=VEST_ALIASES,
+              helmet_min_conf=HELMET_MIN_CONF, vest_min_conf=VEST_MIN_CONF):
     """For every detected person, check whether a helmet and a vest
     detection overlap their bbox.
 
@@ -89,32 +147,23 @@ def check_ppe(yoloe_result, helmet_aliases=HELMET_ALIASES, vest_aliases=VEST_ALI
     A frame with no detected people is trivially compliant.
     """
     detections = _detections_from_yoloe_result(yoloe_result)
-
-    persons = [d for d in detections if str(d.get("class_name", "")).strip().lower() == "person"]
-    helmets = [d for d in detections if str(d.get("class_name", "")).strip().lower() in helmet_aliases]
-    vests = [d for d in detections if str(d.get("class_name", "")).strip().lower() in vest_aliases]
+    people = compute_frame_compliance(detections, helmet_aliases, vest_aliases, helmet_min_conf, vest_min_conf)
 
     violations = []
-    for person in persons:
-        person_box = person.get("bbox")
-        if person_box is None:
+    for person in people:
+        if person["compliant"]:
             continue
-
-        has_helmet = any(_overlaps_person(h["bbox"], person_box) for h in helmets if h.get("bbox"))
-        has_vest = any(_overlaps_person(v["bbox"], person_box) for v in vests if v.get("bbox"))
-
-        if not (has_helmet and has_vest):
-            missing = []
-            if not has_helmet:
-                missing.append("helmet")
-            if not has_vest:
-                missing.append("vest")
-            violations.append({"bbox": person_box, "missing": missing})
+        missing = []
+        if not person["has_helmet"]:
+            missing.append("helmet")
+        if not person["has_vest"]:
+            missing.append("vest")
+        violations.append({"bbox": person["bbox"], "missing": missing})
 
     return {
         "mode": "ppe",
         "compliant": len(violations) == 0,
-        "person_count": len(persons),
+        "person_count": len(people),
         "violations": violations,
     }
 

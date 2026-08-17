@@ -232,19 +232,29 @@ def mux_test_clip_audio(video_path, duration_sec):
             os.remove(tmp_path)
 
 
-def save_clips(frames, prefix="clip"):
+def save_clips(frames, prefix="clip", fps=None):
     """Write a sequence of frames to disk as a single mp4 clip. Returns the
     saved file path, or None if there are no frames to write.
+
+    `fps` should be the *actual* rate the frames were captured at (real
+    elapsed wall-clock seconds / frame count), not the configured CLIP_FPS --
+    capture_loop's inner loop runs at whatever rate CAPTURE_INTERVAL_SEC's
+    sleep actually achieves, which doesn't match CLIP_FPS, so stamping the
+    container at CLIP_FPS made every saved clip play back in slow motion
+    relative to how long the capture window really was. Falls back to
+    CLIP_FPS only if the caller doesn't know the real rate.
     """
     if not frames:
         return None
+    if not fps or fps <= 0:
+        fps = CLIP_FPS
     date = time.strftime("%d_%m_%Y", time.localtime())
     os.makedirs(CLIPS_DIR + "/" + date, exist_ok=True)
     path = os.path.join(CLIPS_DIR, date, f"{prefix}_{int(time.time())}.mp4")
 
 
     h, w = frames[0].shape[:2]
-    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), CLIP_FPS, (w, h))
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     try:
         for frame in frames:
             writer.write(frame)
@@ -252,7 +262,7 @@ def save_clips(frames, prefix="clip"):
         writer.release()
 
     if TEST_MODE:
-        mux_test_clip_audio(path, len(frames) / CLIP_FPS)
+        mux_test_clip_audio(path, len(frames) / fps)
 
     return path
 
@@ -516,7 +526,9 @@ def capture_loop(cap):
                 set_latest_frame(annotated)
                 time.sleep(CAPTURE_INTERVAL_SEC)
 
-            path = save_clips(frames, prefix="clip")
+            elapsed = time.time() - clip_start
+            actual_fps = len(frames) / elapsed if elapsed > 0 else CLIP_FPS
+            path = save_clips(frames, prefix="clip", fps=actual_fps)
             event_id = f"{CAMERA_ID}-{int(time.time() * 1000)}"
             recorded_at = datetime.now(timezone.utc).isoformat()
 
