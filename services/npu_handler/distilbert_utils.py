@@ -58,6 +58,10 @@ class DistilBertTextClassifier:
             truncation=True,
             max_length=self.max_length,
         )
+        # DistilBertForSequenceClassification.forward() doesn't accept
+        # token_type_ids -- unlike BERT, DistilBERT has no segment
+        # embeddings, but the tokenizer still emits it by default.
+        encoded.pop("token_type_ids", None)
         encoded = {name: tensor.to(self.device) for name, tensor in encoded.items()}
 
         with torch.inference_mode():
