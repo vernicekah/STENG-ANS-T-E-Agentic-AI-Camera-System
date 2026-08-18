@@ -1,0 +1,24 @@
+[Unit]
+Description=Watchdog for npu_handler -- reboots the host if npu_handler freezes while running
+After=network.target
+
+[Service]
+Type=simple
+# Runs as root so `systemctl reboot` needs no interactive sudo password.
+User=root
+ExecStart=/usr/bin/python3 /home/genai-pc-1/Desktop/STENG-ANS-T-E-Agentic-AI-Camera-System/services/npu_handler/watchdog.py
+Restart=always
+RestartSec=5
+
+# Uncomment to tune (defaults: poll every 15s, 30s per-request timeout,
+# reboot after 180s unresponsive):
+# Environment=NPU_HEALTH_URL=http://localhost:8084/health
+# Environment=WATCHDOG_POLL_INTERVAL_SEC=15
+# Environment=WATCHDOG_FREEZE_THRESHOLD_SEC=180
+# Environment=WATCHDOG_REQUEST_TIMEOUT_SEC=30
+# Environment=WATCHDOG_PAUSE_FILE=/run/npu-handler-watchdog.pause
+# Environment=WATCHDOG_LOG_FILE=/var/log/npu-handler-watchdog.log
+# Environment=WATCHDOG_DRY_RUN=1
+
+[Install]
+WantedBy=multi-user.target

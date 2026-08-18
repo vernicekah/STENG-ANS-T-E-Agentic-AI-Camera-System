@@ -32,7 +32,7 @@ KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "192.168.0.1
 EVENTS_TOPIC = os.environ.get("EVENTS_TOPIC", "events.detected")
 RESULTS_TOPIC = os.environ.get("RESULTS_TOPIC", "agent.results")
 AGENT_DOMAIN_TOPIC = os.environ.get("AGENT_DOMAIN_TOPIC", "agent.domain")
-NPU_HANDLER_BASE_URL = os.environ.get("NPU_HANDLER_BASE_URL", "http://npu_handler:8084")
+NPU_HANDLER_BASE_URL = os.environ.get("NPU_HANDLER_BASE_URL", "http://host.docker.internal:8084")
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", 30))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8083"))
 

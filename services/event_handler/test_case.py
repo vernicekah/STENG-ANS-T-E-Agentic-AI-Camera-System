@@ -8,7 +8,7 @@ a route is actually running its model or just returning a placeholder
 because nothing is mounted.
 
 Run against a live npu_handler, e.g.:
-    docker compose up -d npu_handler
+    cd services/npu_handler && ../../mera-env/bin/python3 main.py
     python test_case.py
     python test_case.py --routes yoloe,xclip
     python test_case.py --base-url http://localhost:8084 --video test_case/fight.mp4

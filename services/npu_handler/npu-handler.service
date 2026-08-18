@@ -1,0 +1,23 @@
+[Unit]
+Description=npu_handler -- vision/audio inference HTTP service (Sakura2 NPU via MERA)
+After=network.target
+
+[Service]
+Type=simple
+User=genai-pc-1
+Group=genai-pc-1
+WorkingDirectory=/home/genai-pc-1/Desktop/STENG-ANS-T-E-Agentic-AI-Camera-System/services/npu_handler
+ExecStart=/home/genai-pc-1/Desktop/STENG-ANS-T-E-Agentic-AI-Camera-System/mera-env/bin/python3 main.py
+Restart=always
+RestartSec=5
+# Engine construction (loading MERA deployments onto the NPU) can take
+# several minutes -- see docker-compose.yml's history for the ~4min+ dinov3
+# load time -- give it real headroom before systemd calls startup a failure.
+TimeoutStartSec=600
+
+# Uncomment to override defaults (see README.md's Configuration table):
+# Environment=SERVICE_PORT=8084
+# Environment=KAFKA_BOOTSTRAP_SERVERS=192.168.0.109:9092
+
+[Install]
+WantedBy=multi-user.target

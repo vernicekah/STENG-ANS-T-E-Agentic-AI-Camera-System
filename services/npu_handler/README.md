@@ -11,20 +11,14 @@ default `8084`).
 
 The MERA SDK (`mera`, `mera2-runtime`, `mera-tvm-runtime`, `mera-models`) is
 EdgeCortix's proprietary wheel bundle, not on PyPI, and not committed to
-this repo (see `.gitignore`). It's **bind-mounted from the host at run
-time**, not baked into the image at build time (that used to be the case;
-baking it in made every `docker build` reinstall the entire SDK + torch +
-transformers from scratch, several minutes even with layer caching -- see
-git history around "remove mera-env" / the switch back for the full
-reasoning). The tradeoff: this is fast to rebuild, but `mera-env/` is
-host-specific and does **not** travel with `git pull` or `docker build` --
-every machine that runs `npu_handler` needs its own populated copy.
+this repo (see `.gitignore`). `npu_handler` runs directly against this
+venv's own interpreter (`mera-env/bin/python3 main.py`) rather than a
+system Python, so `mera-env/` is host-specific and does **not** travel with
+`git pull` -- every machine that runs `npu_handler` needs its own populated
+copy at the repo root.
 
-**Symptom if this isn't set up**: `npu_handler` fails to start with
-`exec: "python": executable file not found in $PATH` -- the bind mount is
-empty/missing, `PATH="/mera-env/bin:${PATH}"` resolves to nothing, and the
-bare `ubuntu:24.04` base image never gets its own Python installed (it
-relies entirely on the mounted venv).
+**Symptom if this isn't set up**: `../../mera-env/bin/python3: No such
+file or directory` when starting `npu_handler`.
 
 To populate `mera-env` on a new machine:
 
@@ -33,9 +27,9 @@ To populate `mera-env` on a new machine:
    via `uv venv --seed --python 3.10`) with `mera`, `mera2-runtime`,
    `mera-tvm-runtime`, `mera-models`, `torch`, `transformers`, `onnxruntime`,
    `opencv`, etc. already installed.
-2. Copy (or leave in place and point `MERA_ENV_HOST_PATH` at) that venv.
-   If copied to a different path than where it was originally built, its
-   console scripts still have shebangs baked to the *original* path (e.g.
+2. Place it at the repo root (`mera-env/`, alongside `docker-compose.yml`).
+   If copied from a machine where it was built at a different path, its
+   console scripts still have shebangs baked to that *original* path (e.g.
    `mera-env/bin/pip`'s shebang points at wherever `uv venv` first created
    it) -- use `mera-env/bin/python3 -m pip install ...`, never the `pip`
    script directly, or installs silently land in the wrong (original)
@@ -49,57 +43,58 @@ To populate `mera-env` on a new machine:
      "git+https://github.com/ultralytics/CLIP.git"
    ```
    (versions should match `requirements.txt` in this directory.)
-4. In `.env` at the repo root, set `MERA_ENV_HOST_PATH` to that venv's path,
-   and `MERA_UV_PYTHON_HOST_PATH` to the **parent** directory of the uv
-   python install it points to (e.g. `~/.local/share/uv/python`, not one
-   specific `cpython-3.10.20-...` subdir) -- `mera-env/bin/python` is a
-   symlink chain through an unversioned alias directory that needs its
-   sibling real-version directory present alongside it to resolve.
 
 ## Getting `mobileclip_blt.ts`
 
 `yoloe.py`'s `set_classes()` call triggers Ultralytics to lazily download
 MobileCLIP-BLT's text encoder (~572MB TorchScript file) into its current
-working directory (`/app` in-container) the first time the yoloe engine
-initializes. `docker-compose.yml` bind-mounts an already-downloaded copy at
-`./mobileclip_blt.ts:/app/mobileclip_blt.ts:ro` so it's never re-fetched on
-every container recreate (and never corrupted by a recreate interrupting the
-download mid-transfer).
+working directory the first time the yoloe engine initializes. This
+directory has `mobileclip_blt.ts` as a symlink to the repo-root copy
+(`../../mobileclip_blt.ts`) so it's never re-fetched on every restart (and
+never corrupted by a restart interrupting the download mid-transfer).
 
 If that file is missing on a new machine, there's no separate
 download/conversion step to run manually -- just let Ultralytics do its
-normal first-run download, then capture the result for the mount:
+normal first-run download with network access (watch the logs for
+`Downloading ... mobileclip_blt.ts`), then move the result to the repo root
+and symlink it back:
 
-1. Comment out the `mobileclip_blt.ts` line in `docker-compose.yml`'s
-   `npu_handler` volumes (the mount would otherwise be a read-only
-   directory pointing nowhere, and Docker will auto-create an empty
-   directory there if the host file doesn't exist -- blocking the write).
-2. `docker compose up -d npu_handler` with network access; watch the logs
-   for `Downloading ... mobileclip_blt.ts` to confirm it's fetching.
-3. Once it's loaded (`[npu_handler] loaded yoloe model from ...` in the
-   logs), copy it out: `docker cp npu_handler:/app/mobileclip_blt.ts
-   ./mobileclip_blt.ts` (run from the repo root).
-4. Uncomment the volume line and `docker compose up -d npu_handler` again
-   to pick up the mount.
+```bash
+mv mobileclip_blt.ts ../../mobileclip_blt.ts
+ln -s ../../mobileclip_blt.ts mobileclip_blt.ts
+```
 
 ## Running it
 
-Via docker-compose (from the repo root):
-
-```bash
-docker compose up npu_handler
-```
-
-This builds the image (system libs + app code only, no SDK) and bind-mounts
-`mera-env`, the uv python it points to, and `./services/npu_handler/models`
-into the container.
-
-Standalone (without docker), from this directory, using the venv's own
+`npu_handler` runs as a plain local process on the host, not a container --
+this gives the MERA toolchain direct, un-virtualized access to `mera-env`
+and the Sakura2 hardware (see the PCIe-passthrough note in
+`docker-compose.yml`'s history for why device passthrough into a container
+was tried and reverted). From this directory, using `mera-env`'s own
 interpreter:
 
 ```bash
 ../../mera-env/bin/python3 main.py
 ```
+
+All model/config paths default to locations relative to this directory
+(`./models`, `./models_uploaded`, `./config`) regardless of the caller's
+cwd, so no extra env vars are needed beyond what `.env`/`config.cfg`
+already set. Override any of them (e.g. `SERVICE_PORT`, `YOLOE_MODEL_PATH`)
+the same way as before, via environment variables -- see the table below.
+
+`camera`, `event_handler`, and `ai_agent` still run in docker-compose and
+reach this process over `host.docker.internal:8084` (see their
+`NPU_HANDLER_URL`/`NPU_HANDLER_BASE_URL` defaults in `docker-compose.yml`),
+so start this process before or alongside `docker compose up`.
+
+### Running it unattended (survives reboot, no login required)
+
+For a box that has to recover on its own, run npu_handler as a systemd
+service instead of a manual background process, paired with a watchdog
+that reboots the host if it ever freezes. See
+**[RECOVERY.md](RECOVERY.md)** for the full setup, the reboot decision
+logic, testing steps, and maintenance/uninstall instructions.
 
 ## Configuration
 
@@ -108,9 +103,9 @@ Set via environment variables:
 | Variable | Default | Purpose |
 |---|---|---|
 | `SERVICE_PORT` | `8084` | Port the HTTP server listens on |
-| `DINO_MODEL_PATH` | `/app/models/dino.onnx` | DINO model (dir = MERA deployment, file = ONNX) |
+| `DINO_MODEL_PATH` | `./models/deploy_dino3-vitb` | DINO model (dir = MERA deployment, file = ONNX) |
 | `DINO_TARGET` / `DINO_DEVICE` | `ip` / `sakura2` | MERA target/device for DINO |
-| `VISION_MODEL_PATH`, `EMBED_MODEL_PATH`, `MLP_MODEL_PATH`, `LANGUAGE_MODEL_PATH` | `/app/models/internvl/...` | InternVL's four sub-models |
+| `VISION_MODEL_PATH`, `EMBED_MODEL_PATH`, `MLP_MODEL_PATH`, `LANGUAGE_MODEL_PATH` | `./models/internvl/...` | InternVL's four sub-models |
 | `INTERNVL_TARGET` / `INTERNVL_DEVICE` | `ip` / `sakura2` | MERA target/device for InternVL |
 | `VIDEOMAE_MODEL_PATH` | from `config.cfg` | ONNX model file, runs on CPU |
 | `VIDEOMAE_CLASSES_PATH` | from `config.cfg` | Class labels (`.json` id→label or newline-separated) |
@@ -298,3 +293,9 @@ curl -X POST http://localhost:8084/infer/dino \
   -H "Content-Type: application/json" \
   -d "{\"image_b64\": \"$IMG_B64\"}"
 ```
+
+## Watchdog (auto-reboot on freeze)
+
+A separate process (`watchdog.py`) polls npu_handler's health and reboots
+the host if it freezes while in use. See **[RECOVERY.md](RECOVERY.md)** for
+how it works, installation, testing, and configuration.

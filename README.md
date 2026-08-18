@@ -3,8 +3,10 @@ STENG ANS T&amp;E Agentic AI Camera System
 
 ## Services
 
-`docker compose up --build` starts four services: `camera`, `event_handler`,
-`npu_handler`, `ai_agent`. See each service's own README for details
+`docker compose up --build` starts three services: `camera`, `event_handler`,
+`ai_agent`. `npu_handler` runs separately as a local host process (not in
+docker-compose) -- see `services/npu_handler/README.md` ("Running it") for
+why and how to start it. See each service's own README for details
 (`services/npu_handler/README.md` is the most detailed).
 
 ## Setting up a fresh machine (or recovering from a wipe)
@@ -72,10 +74,12 @@ needs to (re)populate them itself:
 ### Recovery order
 
 1. Recreate `.env`
-2. `docker compose up --build -d` (expect `npu_handler` to fail on missing
-   `mera-env`, `camera` to fail on missing `/dev/video0` and/or siglip cache
-   — that's expected at this point)
+2. `docker compose up --build -d` (expect `camera` to fail on missing
+   `/dev/video0` and/or siglip cache — that's expected at this point)
 3. Rebuild `mera-env` (see `services/npu_handler/README.md`)
 4. Re-populate `services/npu_handler/models/`
 5. Handle the `mobileclip_blt.ts` and `services/camera/models` gotchas above
-6. `docker compose up -d` to bring everything up with mounts/env restored
+6. `docker compose up -d` to bring the compose services back up with
+   mounts/env restored, and start `npu_handler` separately (`cd
+   services/npu_handler && ../../mera-env/bin/python3 main.py`) — the other
+   services reach it over `host.docker.internal:8084`

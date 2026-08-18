@@ -7,12 +7,17 @@ from abc import ABC, abstractmethod
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+# This process runs directly on the host (no container, no /app WORKDIR) --
+# every path default below is resolved against this file's own directory so
+# it works regardless of the caller's cwd.
+BASE_DIR = Path(__file__).resolve().parent
+
 # Must be set before transformers/huggingface_hub are imported anywhere below
 # (xclip_engine.py, videomae_engine.py) -- huggingface_hub reads these into
 # module-level constants at import time, so setting them later has no effect.
 # Forces XCLIPModel/VideoMAEImageProcessor.from_pretrained() to resolve
 # purely from the local models/ folder's cached snapshots, never the network.
-os.environ.setdefault("HF_HUB_CACHE", "/app/models")
+os.environ.setdefault("HF_HUB_CACHE", str(BASE_DIR / "models"))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import cv2
@@ -44,16 +49,24 @@ from yamnet_utils import (
     validate_lookup_classes,
 )
 
+def _resolve(path):
+    """Resolve a config.cfg path (relative to BASE_DIR) or return None unchanged."""
+    if not path:
+        return path
+    p = Path(path)
+    return str(p if p.is_absolute() else BASE_DIR / p)
+
+
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
-MODEL_PATH = os.environ.get("MODEL_PATH", "/app/models/model.onnx")
-DINO_MODEL_PATH = os.environ.get("DINO_MODEL_PATH", "/app/models/deploy_dino3-vitb")
+MODEL_PATH = os.environ.get("MODEL_PATH", str(BASE_DIR / "models" / "model.onnx"))
+DINO_MODEL_PATH = os.environ.get("DINO_MODEL_PATH", str(BASE_DIR / "models" / "deploy_dino3-vitb"))
 DINO_TARGET = os.environ.get("DINO_TARGET", "ip")
 DINO_DEVICE = os.environ.get("DINO_DEVICE", "sakura2")
 
-VISION_MODEL_PATH = os.environ.get("VISION_MODEL_PATH", "/app/models/internvl/vision_model")
-EMBED_MODEL_PATH = os.environ.get("EMBED_MODEL_PATH", "/app/models/internvl/embed_tokens")
-MLP_MODEL_PATH = os.environ.get("MLP_MODEL_PATH", "/app/models/internvl/mlp1")
-LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", "/app/models/internvl/language_model")
+VISION_MODEL_PATH = os.environ.get("VISION_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "vision_model"))
+EMBED_MODEL_PATH = os.environ.get("EMBED_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "embed_tokens"))
+MLP_MODEL_PATH = os.environ.get("MLP_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "mlp1"))
+LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "language_model"))
 INTERNVL_TARGET = os.environ.get("INTERNVL_TARGET", "ip")
 INTERNVL_DEVICE = os.environ.get("INTERNVL_DEVICE", "sakura2")
 
@@ -62,21 +75,20 @@ INTERNVL_DEVICE = os.environ.get("INTERNVL_DEVICE", "sakura2")
 # can only handle 4D, so it can't be deployed there at all (hard frontend
 # crash, not just an accuracy bug). See videomae_engine.py's docstring.
 _videomae_cfg = CONFIG["videomae"]
-VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", _videomae_cfg.get("model_path"))
-VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", _videomae_cfg.get("classes_path"))
+VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", _resolve(_videomae_cfg.get("model_path")))
+VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", _resolve(_videomae_cfg.get("classes_path")))
 
 _yoloe_cfg = CONFIG["yoloe"]
-YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", _yoloe_cfg.get("model_path"))
+YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", _resolve(_yoloe_cfg.get("model_path")))
 # Runtime model_path swaps (POST /infer/yoloe {"model_path": ...}) are
 # resolved against this directory and rejected if they'd escape it -- the
 # request body is otherwise-untrusted input and this process can read any
-# file it's handed, so keep it scoped to the mounted, read-only models dir.
-YOLOE_MODELS_DIR = Path(os.environ.get("YOLOE_MODELS_DIR", "/app/models")).resolve()
-# Separate, writable directory for POST /models/yoloe uploads -- YOLOE_MODELS_DIR
-# is bind-mounted read-only in docker-compose.yml (protects the baked-in
-# checkpoints), so uploads land here instead and get merged into the
-# resolver's search path alongside it.
-YOLOE_UPLOAD_DIR = Path(os.environ.get("YOLOE_UPLOAD_DIR", "/app/models_uploaded")).resolve()
+# file it's handed, so keep it scoped to the models dir.
+YOLOE_MODELS_DIR = Path(os.environ.get("YOLOE_MODELS_DIR", str(BASE_DIR / "models"))).resolve()
+# Separate directory for POST /models/yoloe uploads, kept apart from the
+# baked-in checkpoints in YOLOE_MODELS_DIR, merged into the resolver's
+# search path alongside it.
+YOLOE_UPLOAD_DIR = Path(os.environ.get("YOLOE_UPLOAD_DIR", str(BASE_DIR / "models_uploaded"))).resolve()
 YOLOE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_YOLOE_UPLOAD_BYTES = int(os.environ.get("MAX_YOLOE_UPLOAD_BYTES", 500 * 1024 * 1024))
 # checkpoints can also arrive over Kafka instead of POST /models/yoloe --
@@ -94,22 +106,22 @@ XCLIP_DEVICE = os.environ.get("XCLIP_DEVICE", _xclip_cfg.get("device"))
 XCLIP_PROMPTS = dict(CONFIG["xclip.prompts"]) if CONFIG.has_section("xclip.prompts") and CONFIG["xclip.prompts"] else None
 
 _fusion_cfg = CONFIG["fusion"]
-FUSION_DINO_DIR = os.environ.get("FUSION_DINO_DIR", _fusion_cfg.get("dino_dir"))
-FUSION_INJECTOR_DIR = os.environ.get("FUSION_INJECTOR_DIR", _fusion_cfg.get("injector_dir"))
-FUSION_STEM_DIR = os.environ.get("FUSION_STEM_DIR", _fusion_cfg.get("stem_dir"))
-FUSION_NECK_DIR = os.environ.get("FUSION_NECK_DIR", _fusion_cfg.get("neck_dir"))
-FUSION_YOLO_CHECKPOINT = os.environ.get("FUSION_YOLO_CHECKPOINT", _fusion_cfg.get("yolo_checkpoint"))
-FUSION_YOLO_WEIGHTS = os.environ.get("FUSION_YOLO_WEIGHTS", _fusion_cfg.get("yolo_weights"))
+FUSION_DINO_DIR = os.environ.get("FUSION_DINO_DIR", _resolve(_fusion_cfg.get("dino_dir")))
+FUSION_INJECTOR_DIR = os.environ.get("FUSION_INJECTOR_DIR", _resolve(_fusion_cfg.get("injector_dir")))
+FUSION_STEM_DIR = os.environ.get("FUSION_STEM_DIR", _resolve(_fusion_cfg.get("stem_dir")))
+FUSION_NECK_DIR = os.environ.get("FUSION_NECK_DIR", _resolve(_fusion_cfg.get("neck_dir")))
+FUSION_YOLO_CHECKPOINT = os.environ.get("FUSION_YOLO_CHECKPOINT", _resolve(_fusion_cfg.get("yolo_checkpoint")))
+FUSION_YOLO_WEIGHTS = os.environ.get("FUSION_YOLO_WEIGHTS", _resolve(_fusion_cfg.get("yolo_weights")))
 FUSION_TARGET = os.environ.get("FUSION_TARGET", _fusion_cfg.get("target"))
 FUSION_DEVICE = os.environ.get("FUSION_DEVICE", _fusion_cfg.get("device"))
 FUSION_CONF = float(os.environ.get("FUSION_CONF", _fusion_cfg.get("conf")))
 FUSION_IOU = float(os.environ.get("FUSION_IOU", _fusion_cfg.get("iou")))
 FUSION_CLASSES = os.environ.get("FUSION_CLASSES", _fusion_cfg.get("classes", fallback=""))
 
-YAMNET_MODEL_PATH = os.environ.get("YAMNET_MODEL_PATH","/app/models/yamnet",)
-YAMNET_CLASS_MAP_PATH = os.environ.get("YAMNET_CLASS_MAP_PATH","/app/models/yamnet_class_map.csv",)
-YAMNET_LOOKUP_PATH = os.environ.get("YAMNET_LOOKUP_PATH","/app/config/audio_lookup.yaml",)
-YAMNET_CONFIG_PATH = os.environ.get("YAMNET_CONFIG_PATH","/app/config/live_config.yaml",)
+YAMNET_MODEL_PATH = os.environ.get("YAMNET_MODEL_PATH", str(BASE_DIR / "models" / "yamnet"))
+YAMNET_CLASS_MAP_PATH = os.environ.get("YAMNET_CLASS_MAP_PATH", str(BASE_DIR / "models" / "yamnet_class_map.csv"))
+YAMNET_LOOKUP_PATH = os.environ.get("YAMNET_LOOKUP_PATH", str(BASE_DIR / "config" / "audio_lookup.yaml"))
+YAMNET_CONFIG_PATH = os.environ.get("YAMNET_CONFIG_PATH", str(BASE_DIR / "config" / "live_config.yaml"))
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
