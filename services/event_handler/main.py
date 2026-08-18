@@ -19,6 +19,8 @@ EVENTS_TOPIC = os.environ.get("EVENTS_TOPIC", CONFIG.get("kafka", "events_topic"
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", CONFIG.get("kafka", "bootstrap_servers"))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", CONFIG.get("server", "service_port")))
 NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_url"))
+NPU_INTERNVL_URL = os.environ.get("NPU_INTERNVL_URL", CONFIG.get("npu", "internvl_url"))
+INTERNVL_PROMPT = os.environ.get("INTERNVL_PROMPT", CONFIG.get("npu", "internvl_prompt"))
 # videomae/xclip only make sense for clips (both need >= 8 frames), so
 # npu_worker only calls these for kind == "clip", never for single frames.
 NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", CONFIG.get("npu", "videomae_url"))
@@ -183,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def send_to_npu(data, kind="frame", url=None, engine="yoloe"):
+def send_to_npu(data, kind="frame", url=None, engine="yoloe", text=None):
     """POST data to one of npu_handler's /infer/* routes.
 
     Single frames go through the image_b64 field; clips are decoded into
@@ -201,6 +203,9 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe"):
             body = {"frames_b64": extract_clip_frames_b64(data)}
         else:
             body = {"image_b64": base64.b64encode(data).decode("ascii")}
+
+        if text is not None:
+            body["text"] = text
 
         payload = json.dumps(body).encode("utf-8")
         publish_activity("out", target="npu_handler", engine=engine, kind=kind, bytes=len(payload))
@@ -279,6 +284,20 @@ def npu_worker():
             _shutdown_event.wait(0.1)
             continue
         kind, data = item
+
+        internvl_result = None
+        if kind == "clip":
+            internvl_result = send_to_npu(
+                data,
+                kind=kind,
+                url=NPU_INTERNVL_URL,
+                engine="internvl",
+                text=INTERNVL_PROMPT,
+            )
+            if internvl_result is not None:
+                print(f"[event_handler] internvl result: mode={internvl_result.get('mode')} "
+                      f"text={internvl_result.get('outputs', {}).get('text')}")
+
         result = send_to_npu(data, kind=kind)
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")

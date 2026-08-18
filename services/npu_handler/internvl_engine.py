@@ -183,6 +183,126 @@ class InternVLEngine:
         output = predictor.run().get_output().copy()
         return output[:, :id_length, :]
 
+    def extract_video_frames(
+        video_path: str,
+        interval_seconds: float = 1.0,
+        max_frames: int | None = None,
+    ) -> tuple[list[np.ndarray], list[float]]:
+        """
+        Extract frames from a video at a fixed time interval.
+
+        Args:
+            video_path:
+                Path to the input video.
+
+            interval_seconds:
+                Time between extracted frames in seconds.
+                For example:
+                    1.0 -> one frame every second
+                    0.5 -> two frames every second
+                    2.0 -> one frame every two seconds
+
+            max_frames:
+                Optional maximum number of frames to extract.
+
+        Returns:
+            frames:
+                List of OpenCV BGR images.
+
+            timestamps:
+                Timestamp in seconds corresponding to each frame.
+        """
+
+        video_path = str(video_path)
+
+        if not os.path.isfile(video_path):
+            raise FileNotFoundError(
+                f"Video not found: {video_path}"
+            )
+
+        if interval_seconds <= 0:
+            raise ValueError(
+                "interval_seconds must be greater than 0"
+            )
+
+        cap = cv2.VideoCapture(video_path)
+
+        if not cap.isOpened():
+            raise RuntimeError(
+                f"Could not open video: {video_path}"
+            )
+
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        if fps <= 0:
+            cap.release()
+            raise RuntimeError(
+                f"Could not determine FPS for video: {video_path}"
+            )
+
+        duration_seconds = frame_count / fps
+
+        print(
+            f"[video] path={video_path}"
+        )
+        print(
+            f"[video] fps={fps:.3f}, "
+            f"frames={frame_count}, "
+            f"duration={duration_seconds:.3f}s"
+        )
+        print(
+            f"[video] extracting one frame every "
+            f"{interval_seconds}s"
+        )
+
+        frames = []
+        timestamps = []
+
+        next_timestamp = 0.0
+
+        while next_timestamp < duration_seconds:
+
+            # Convert timestamp -> frame number
+            frame_number = int(round(next_timestamp * fps))
+
+            if frame_number >= frame_count:
+                break
+
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
+
+            ret, frame = cap.read()
+
+            if not ret:
+                print(
+                    f"[video] failed to read frame "
+                    f"at {next_timestamp:.3f}s"
+                )
+                break
+
+            frames.append(frame)
+            timestamps.append(next_timestamp)
+
+            print(
+                f"[video] extracted frame "
+                f"{len(frames)}: "
+                f"t={next_timestamp:.3f}s "
+                f"(frame {frame_number})"
+            )
+
+            if max_frames is not None and len(frames) >= max_frames:
+                break
+
+            next_timestamp += interval_seconds
+
+        cap.release()
+
+        print(
+            f"[video] extracted {len(frames)} frames"
+        )
+
+        return frames, timestamps
+
     def infer(self, image_bgr: np.ndarray, text: str = "Describe the image.", model_flags=None) -> dict:
         if not self.is_loaded:
             mean_bgr = image_bgr.mean(axis=(0, 1)).tolist()
@@ -253,19 +373,41 @@ class InternVLEngine:
 
         decoded_text = self.tokenizer.decode(generated_tokens, skip_special_tokens=True)
 
-        return {"mode": "internvl", "outputs": {"text": decoded_text, "prompt": text}}
+        return {
+            "mode": "internvl",
+            "outputs": {
+                "text": decoded_text,
+                "prompt": text,
+                "vit_embeds": vit_embeds,
+            },
+        }
 
     def infer_clip(self, frames, text="Describe the image.", model_flags=None):
-        """Run InternVL independently on every frame."""
+        """Use only the middle frame of the clip so the same clip can feed
+        InternVL without reprocessing every frame.
+
+        Returns the single-frame result and exposes vit_embeds for later
+        downstream ML use.
+        """
+        if not frames:
+            raise ValueError("empty clip")
+
         if not self.is_loaded:
-            return {"mode": "placeholder", "outputs": []}
+            return {"mode": "placeholder", "outputs": {"text": "", "prompt": text, "vit_embeds": None}}
 
-        outputs = []
-        print(f"[InternVL] Running inference on {len(frames)} frames...")
+        middle_idx = len(frames) // 2
+        frame = frames[middle_idx]
+        result = self.infer(image_bgr=frame, text=text, model_flags=model_flags)
 
-        for i, frame in enumerate(frames):
-            print(f"[InternVL] Frame {i + 1}/{len(frames)}")
-            result = self.infer(image_bgr=frame, text=text, model_flags=model_flags)
-            outputs.append(result["outputs"]["text"])
+        # To extract vit_embeds for another function, use outputs["vit_embeds"] from the result
 
-        return {"mode": "internvl_video", "outputs": outputs}
+        return {
+            "mode": "internvl",
+            "outputs": {
+                "text": result["outputs"]["text"],
+                "prompt": result["outputs"]["prompt"],
+                "vit_embeds": result["outputs"]["vit_embeds"],
+            },
+        }
+
+    

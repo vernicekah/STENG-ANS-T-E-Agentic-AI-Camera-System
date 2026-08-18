@@ -59,6 +59,11 @@ services:
       CLIPS_TOPIC: ${CLIPS_TOPIC:-camera.clips}
       EVENTS_TOPIC: ${EVENTS_TOPIC:-events.detected}
       NPU_HANDLER_URL: ${NPU_HANDLER_URL:-http://npu_handler:8084/infer/dino}
+      NPU_VIDEOMAE_URL: ${NPU_VIDEOMAE_URL:-http://npu_handler:8084/infer/videomae}
+      NPU_XCLIP_URL: ${NPU_XCLIP_URL:-http://npu_handler:8084/infer/xclip}
+      NPU_INTERNVL_URL: ${NPU_INTERNVL_URL:-http://npu_handler:8084/infer/internvl}
+      INTERNVL_PROMPT: ${INTERNVL_PROMPT:-Describe what you see in this image.}
+      CAMERA_LATEST_FRAME_URL: ${CAMERA_LATEST_FRAME_URL:-http://camera:8081/latest_frame}
       CAMERA_OVERLAY_URL: ${CAMERA_OVERLAY_URL:-http://camera:8085/overlay}
       SERVICE_PORT: 8082
     restart: unless-stopped
