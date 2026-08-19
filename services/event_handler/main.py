@@ -52,7 +52,7 @@ MAX_KAFKA_MESSAGE_BYTES = int(os.environ.get("MAX_KAFKA_MESSAGE_BYTES", 20 * 102
 # add_to_internal_buffer() -- so an unattended-object report or a frame that
 # looks meaningfully different from what's already buffered can outlive
 # fresher-but-redundant arrivals.
-BUFFER_QUEUE_MAXSIZE = int(os.environ.get("BUFFER_QUEUE_MAXSIZE", 3))
+BUFFER_QUEUE_MAXSIZE = int(os.environ.get("BUFFER_QUEUE_MAXSIZE", 8))
 # how many frames to sample (evenly across the clip's duration) when hashing
 # a clip for buffer novelty scoring -- decode_clip_frames() already decodes
 # every frame just to reach the last one, so sampling several instead of one
@@ -438,24 +438,61 @@ def send_unattended_verdict_to_camera(key, verdict, timeout=5):
 
 
 def raise_severity_alerts(kind, videomae_result, xclip_result):
-    """Run severity.py's xclip/videomae modes over this clip's results and
-    publish anything that alerts (fight/fall, see severity.ALERT_LABELS) to
-    ALERTS_TOPIC immediately -- independent of determine_event_type(), which
-    only publishes videomae's *or* xclip's winning label to events.detected,
-    so a fight/fall alert from the losing engine wouldn't otherwise surface.
+    """Run severity.check_severity() over this clip's videomae+xclip results
+    and publish anything at warning/alert level to ALERTS_TOPIC immediately
+    -- independent of determine_event_type(), which only publishes
+    videomae's *or* xclip's winning label to events.detected, so a
+    severity-worthy label from the losing engine wouldn't otherwise surface.
     """
-    for verdict in (severity.check("videomae", videomae_result), severity.check("xclip", xclip_result)):
-        if not verdict["alert"]:
-            continue
-        print(f"[event_handler] severity alert: {verdict['mode']} label={verdict['label']}")
-        publish_activity("out", target="alerts", kind=kind, mode=verdict["mode"], label=verdict["label"])
-        alert_payload = {
-            "ts": time.time(),
-            "kind": kind,
-            "source": verdict["mode"],
-            "label": verdict["label"],
-        }
-        publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
+    verdict = severity.check_severity(videomae_result, xclip_result)
+    if verdict["level"] is None:
+        return
+
+    print(
+        f"[event_handler] severity {verdict['level']}: "
+        f"videomae={verdict['videomae_label']} xclip={verdict['xclip_label']}"
+    )
+    publish_activity(
+        "out", target="alerts", kind=kind, level=verdict["level"], source="severity",
+        videomae_label=verdict["videomae_label"], xclip_label=verdict["xclip_label"],
+    )
+    alert_payload = {
+        "ts": time.time(),
+        "kind": kind,
+        "level": verdict["level"],
+        "source": "severity",
+        "videomae_label": verdict["videomae_label"],
+        "xclip_label": verdict["xclip_label"],
+    }
+    publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
+
+
+def raise_ppe_warning(kind, yoloe_result):
+    """Run severity.check_ppe() over this frame/clip's yoloe detections and
+    publish a warning to ALERTS_TOPIC if any tracked person is missing a
+    helmet or vest. Requires "helmet"/"vest" in npu_handler's yoloe classes
+    (see YOLOE_CLASSES in npu_handler/config.cfg) -- without them, yoloe
+    never detects either and every person comes back non-compliant, see
+    severity.check_ppe's docstring.
+    """
+    verdict = severity.check_ppe(yoloe_result)
+    if verdict["compliant"] or verdict["person_count"] == 0:
+        return
+
+    print(f"[event_handler] severity warning: ppe violations={len(verdict['violations'])} of {verdict['person_count']} people")
+    publish_activity(
+        "out", target="alerts", kind=kind, level="warning", source="ppe",
+        person_count=verdict["person_count"], violation_count=len(verdict["violations"]),
+    )
+    alert_payload = {
+        "ts": time.time(),
+        "kind": kind,
+        "level": "warning",
+        "source": "ppe",
+        "person_count": verdict["person_count"],
+        "violations": verdict["violations"],
+    }
+    publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
 
 
 _shutdown_event = threading.Event()
@@ -503,6 +540,7 @@ def npu_worker():
         result = send_to_npu(data, kind=kind)
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")
+            raise_ppe_warning(kind, result)
             if result.get("mode") == "yoloe_clip":
                 per_frame_modes = [fr.get("mode") for fr in result.get("frames", [])]
                 overlay_frames = [

@@ -31,7 +31,7 @@ from functools import partial
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
-from video_helper import decode_clip_frames, encode_frame_b64, extract_clip_frames_b64
+from services.event_handler.video_helper import decode_clip_frames, encode_frame_b64, extract_clip_frames_b64
 
 DEFAULT_VIDEO = Path(__file__).parent / "test_case" / "fight.mp4"
 DEFAULT_BASE_URL = os.environ.get("NPU_HANDLER_BASE_URL", "http://localhost:8084")

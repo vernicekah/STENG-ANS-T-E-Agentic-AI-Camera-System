@@ -23,13 +23,27 @@ HELMET_MIN_CONF = 0.35
 VEST_MIN_CONF = 0.35
 
 # xclip/videomae labels (event_handler's BASELINE_PROMPTS / videomae's
-# labels.json, see determine_event_type() in main.py) worth raising an
-# alert over -- shoot is also in that vocabulary but isn't checked here per
-# the request that only fight/fall page out. arson/explosion/roadaccidents
-# (videomaeV2's 8-class checkpoint) are serious incidents on the same tier
-# as fight/fall, so they alert too; "normal" is the no-event class and must
-# never alert.
+# labels.json, see determine_event_type() in main.py) worth raising a
+# severity level over -- shoot is also in that vocabulary but isn't checked
+# here per the request that only fight/fall page out. "normal" is the
+# no-event class and never counts as alert-worthy.
 ALERT_LABELS = {"fight", "fall", "fire", "smoke", "arson", "explosion", "roadaccidents"}
+
+# videomae's top label alone is enough to raise straight to "alert" -- the
+# most serious incident classes in its 8-class checkpoint.
+VIDEOMAE_ALERT_LABELS = {"fight", "fire", "arson", "explosion", "smoke"}
+# videomae's top label alone only raises to "warning" -- still worth a human
+# look, but not paged as urgently as the classes above.
+VIDEOMAE_WARNING_LABELS = {"roadaccidents", "fall"}
+assert VIDEOMAE_ALERT_LABELS | VIDEOMAE_WARNING_LABELS == ALERT_LABELS
+
+LEVEL_WARNING = "warning"
+LEVEL_ALERT = "alert"
+_LEVEL_RANK = {None: 0, LEVEL_WARNING: 1, LEVEL_ALERT: 2}
+
+
+def _max_level(a, b):
+    return a if _LEVEL_RANK[a] >= _LEVEL_RANK[b] else b
 
 
 def _iou(box_a, box_b):
@@ -168,41 +182,58 @@ def check_ppe(yoloe_result, helmet_aliases=HELMET_ALIASES, vest_aliases=VEST_ALI
     }
 
 
-def check_xclip(xclip_result, alert_labels=ALERT_LABELS):
-    """Alert when xclip's zero-shot label is "fight" or "fall".
-
-    Returns:
-        {"mode": "xclip", "alert": bool, "label": str | None}
-    `label` is xclip's raw label whether or not it triggers an alert, so a
-    caller logging/publishing this can always see what was actually seen.
-    """
+def _xclip_label(xclip_result):
     label = (xclip_result or {}).get("outputs", {}).get("label")
-    alert = str(label).strip().lower() in alert_labels if label else False
-
-    return {"mode": "xclip", "alert": alert, "label": label}
+    return str(label).strip().lower() if label else None
 
 
-def check_videomae(videomae_result, alert_labels=ALERT_LABELS):
-    """Alert when videomae's top prediction is "fight" or "fall".
-
-    videomae (see determine_event_type() in main.py) returns predictions
-    sorted best-first, so only predictions[0] is checked -- matching how
-    event_handler already picks videomae's winning label.
-
-    Returns:
-        {"mode": "videomae", "alert": bool, "label": str | None, "predictions": [...]}
-    """
+def _videomae_label(videomae_result):
     predictions = (videomae_result or {}).get("outputs", {}).get("predictions") or []
     label = predictions[0]["label"] if predictions else None
-    alert = str(label).strip().lower() in alert_labels if label else False
+    return str(label).strip().lower() if label else None
 
-    return {"mode": "videomae", "alert": alert, "label": label, "predictions": predictions}
+
+def check_severity(videomae_result, xclip_result, alert_labels=ALERT_LABELS):
+    """Combine videomae + xclip's raw results into one severity verdict.
+
+    Rules, each evaluated independently -- final level is the highest that
+    applies (warning < alert):
+      - xclip's label is alert-worthy (in `alert_labels`, i.e. not the
+        "normal" no-event class) -> at least warning.
+      - videomae's top label is in VIDEOMAE_ALERT_LABELS -> alert.
+      - videomae's top label is in VIDEOMAE_WARNING_LABELS -> warning.
+      - videomae and xclip agree on the same alert-worthy label -> alert,
+        even if neither alone would have (e.g. two independently weaker
+        signals corroborating each other).
+
+    Returns:
+        {"mode": "severity", "level": "alert" | "warning" | None,
+         "videomae_label": str | None, "xclip_label": str | None}
+    `level` is None when nothing above warned or alerted.
+    """
+    videomae_label = _videomae_label(videomae_result)
+    xclip_label = _xclip_label(xclip_result)
+
+    level = None
+    if xclip_label in alert_labels:
+        level = _max_level(level, LEVEL_WARNING)
+    if videomae_label in VIDEOMAE_ALERT_LABELS:
+        level = _max_level(level, LEVEL_ALERT)
+    elif videomae_label in VIDEOMAE_WARNING_LABELS:
+        level = _max_level(level, LEVEL_WARNING)
+    if videomae_label and videomae_label == xclip_label and videomae_label in alert_labels:
+        level = _max_level(level, LEVEL_ALERT)
+
+    return {
+        "mode": "severity",
+        "level": level,
+        "videomae_label": videomae_label,
+        "xclip_label": xclip_label,
+    }
 
 
 MODES = {
     "ppe": check_ppe,
-    "xclip": check_xclip,
-    "videomae": check_videomae,
 }
 
 
