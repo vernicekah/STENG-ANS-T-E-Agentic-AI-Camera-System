@@ -8,9 +8,11 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cv2
+import numpy as np
 from kafka import KafkaConsumer, KafkaProducer
 
-from video_helper import extract_clip_frames_b64
+from video_helper import decode_clip_frames, extract_clip_frames_b64
 from audio_helper import clip_has_audio, extract_clip_audio_f32
 import severity
 from config_loader import CONFIG
@@ -42,12 +44,28 @@ CAMERA_UNATTENDED_VERDICT_URL = os.environ.get(
 # default message size; must be raised together with the broker's own
 # message.max.bytes (see main()).
 MAX_KAFKA_MESSAGE_BYTES = int(os.environ.get("MAX_KAFKA_MESSAGE_BYTES", 20 * 1024 * 1024))
+# npu_worker processes one item at a time (yoloe, then for clips also
+# videomae/xclip/yamnet sequentially -- see npu_worker()) at ~40s/item, while
+# camera posts roughly every 5s -- so ~8 items arrive per drain cycle
+# regardless of buffer size. Rather than just keeping the newest arrivals
+# (a plain sliding window), the buffer is ranked by score -- see
+# add_to_internal_buffer() -- so an unattended-object report or a frame that
+# looks meaningfully different from what's already buffered can outlive
+# fresher-but-redundant arrivals.
+BUFFER_QUEUE_MAXSIZE = int(os.environ.get("BUFFER_QUEUE_MAXSIZE", 3))
+# how many frames to sample (evenly across the clip's duration) when hashing
+# a clip for buffer novelty scoring -- decode_clip_frames() already decodes
+# every frame just to reach the last one, so sampling several instead of one
+# is free; it just means novelty reflects what happens across the whole
+# clip, not only its final moment.
+BUFFER_HASH_FRAMES = int(os.environ.get("BUFFER_HASH_FRAMES", 8))
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
 
-buffer_queue = []
 _buffer_lock = threading.Lock()
+_buffer_items = []  # list of {"kind", "data", "dhashes", "score"}, capped at BUFFER_QUEUE_MAXSIZE
+
 
 def set_status(status: str, **detail):
     with _state_lock:
@@ -55,10 +73,108 @@ def set_status(status: str, **detail):
         _state["last_update"] = time.time()
         _state["detail"] = detail
 
-def add_to_internal_buffer(data, kind="frame"):
-    """Add data to the internal buffer for processing."""
+
+def _dhash(gray_frame):
+    """8x8 difference-hash of a grayscale frame -- cheap and stable enough to
+    tell "basically the same scene" from "something changed", which is all
+    the buffer's novelty scoring needs. Not a rigorous perceptual hash.
+    """
+    small = cv2.resize(gray_frame, (9, 8), interpolation=cv2.INTER_AREA)
+    diff = small[:, 1:] > small[:, :-1]
+    bits = 0
+    for bit in diff.flatten():
+        bits = (bits << 1) | int(bit)
+    return bits
+
+
+def _uniform_sample(items, n):
+    if len(items) <= n:
+        return items
+    return [items[i] for i in np.linspace(0, len(items) - 1, n, dtype=int)]
+
+
+def _representative_dhashes(data, kind):
+    """dHashes representing a frame/clip payload -- one hash for a single
+    frame, or up to BUFFER_HASH_FRAMES hashes evenly sampled across a clip's
+    duration, so novelty scoring reflects the whole clip rather than one
+    moment in it. Returns None if decoding fails, in which case novelty
+    falls back to 1.0 (treated as unlike anything already buffered) rather
+    than blocking the buffer on a bad payload.
+    """
+    try:
+        if kind == "clip":
+            frames = _uniform_sample(decode_clip_frames(data), BUFFER_HASH_FRAMES)
+        else:
+            frames = [cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)]
+        hashes = [_dhash(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)) for f in frames if f is not None]
+        return hashes or None
+    except Exception:
+        return None
+
+
+def _similarity(hashes_a, hashes_b):
+    """Average per-frame similarity between two hash sequences, paired by
+    index -- both sides are sampled the same way, so index i lands at
+    roughly the same point in each clip's timeline. A single-frame payload
+    (kind="frame") is just a length-1 sequence, so this also covers frames.
+    """
+    pairs = list(zip(hashes_a, hashes_b))
+    if not pairs:
+        return 0.0
+    return sum(1.0 - bin(a ^ b).count("1") / 64 for a, b in pairs) / len(pairs)
+
+
+def add_to_internal_buffer(data, kind="frame", unattended=False):
+    """Add data to the scored internal buffer (max BUFFER_QUEUE_MAXSIZE
+    items). Score = unattended flag (0/1, from camera's unattended_keys) +
+    novelty (1 - max similarity to whatever else is buffered, via
+    _representative_dhashes; 1.0 if the buffer is empty or hashing failed).
+
+    When full, the lowest-scoring item among {current occupants, incoming
+    item} is the one that doesn't survive -- so a redundant new frame can
+    itself be the one dropped, leaving the buffer unchanged.
+    """
+    dhashes = _representative_dhashes(data, kind)
+
     with _buffer_lock:
-        buffer_queue.append((kind, data))
+        if _buffer_items and dhashes:
+            novelty = 1.0 - max(_similarity(dhashes, item["dhashes"]) for item in _buffer_items if item["dhashes"])
+        else:
+            novelty = 1.0
+        score = (1.0 if unattended else 0.0) + novelty
+        candidate = {"kind": kind, "data": data, "dhashes": dhashes, "score": score}
+
+        if len(_buffer_items) < BUFFER_QUEUE_MAXSIZE:
+            _buffer_items.append(candidate)
+            return
+
+        weakest_idx = min(range(len(_buffer_items)), key=lambda i: _buffer_items[i]["score"])
+        if _buffer_items[weakest_idx]["score"] >= score:
+            dropped, dropped_reason = candidate, "incoming"
+        else:
+            dropped, dropped_reason = _buffer_items[weakest_idx], "buffered"
+            _buffer_items[weakest_idx] = candidate
+
+    print(
+        f"[event_handler] buffer full (maxsize={BUFFER_QUEUE_MAXSIZE}), dropped {dropped_reason} "
+        f"{dropped['kind']} (score={dropped['score']:.2f}) for incoming {kind} (score={score:.2f})"
+    )
+    publish_activity(
+        "in", source="camera", kind=kind, dropped=dropped["kind"],
+        dropped_reason=dropped_reason, buffer_full=True,
+    )
+
+
+def pop_best_buffered():
+    """Remove and return the highest-scoring (kind, data) item, or None if
+    the buffer is empty. See add_to_internal_buffer() for scoring.
+    """
+    with _buffer_lock:
+        if not _buffer_items:
+            return None
+        best_idx = max(range(len(_buffer_items)), key=lambda i: _buffer_items[i]["score"])
+        item = _buffer_items.pop(best_idx)
+    return item["kind"], item["data"]
 
 
 def publish_to_kafka(producer, topic, value, key=None):
@@ -169,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
             # publishes an ignore/claimed verdict to OPERATOR_DECISIONS_TOPIC
             unattended_keys = payload.get("unattended_keys")
 
-            add_to_internal_buffer(data, kind=kind) # kind = "clip" or "frame" depend on the route received from camera
+            add_to_internal_buffer(data, kind=kind, unattended=bool(unattended_keys)) # kind = "clip" or "frame" depend on the route received from camera
             publish_activity(
                 "in", source="camera", kind=kind, bytes=len(data),
                 **({"unattended_keys": unattended_keys} if unattended_keys else {}),
@@ -379,8 +495,7 @@ def determine_event_type(kind, videomae_result, xclip_result, yamnet_result):
 
 def npu_worker():
     while not _shutdown_event.is_set():
-        with _buffer_lock:
-            item = buffer_queue.pop(0) if buffer_queue else None
+        item = pop_best_buffered()
         if item is None:
             _shutdown_event.wait(0.1)
             continue
