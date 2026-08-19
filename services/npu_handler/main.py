@@ -4,7 +4,7 @@ import os
 import threading
 import time
 from abc import ABC, abstractmethod
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 # This process runs directly on the host (no container, no /app WORKDIR) --
@@ -20,9 +20,31 @@ BASE_DIR = Path(__file__).resolve().parent
 os.environ.setdefault("HF_HUB_CACHE", str(BASE_DIR / "models"))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
+# torch, tensorflow, and onnxruntime are all loaded in this one process, and
+# each defaults to spinning up a worker thread per CPU core for its own math
+# kernels. Left uncapped that's 3x oversubscription on every core -- three
+# frameworks all fighting for all cores at once -- which is what pegs the
+# host at 300%+ CPU even under light load. Must be set before torch is
+# imported anywhere below (xclip_engine.py, fusion_engine.py) since it reads
+# these at import time.
+NPU_HANDLER_THREADS = int(os.environ.get("NPU_HANDLER_THREADS", "4"))
+for _env_var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_var, str(NPU_HANDLER_THREADS))
+
 import cv2
 import numpy as np
 import onnxruntime as ort
+
+cv2.setNumThreads(NPU_HANDLER_THREADS)
+
+
+def ort_session_options() -> ort.SessionOptions:
+    """Shared thread cap for every onnxruntime session this process opens --
+    see the NPU_HANDLER_THREADS comment above."""
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = NPU_HANDLER_THREADS
+    options.inter_op_num_threads = NPU_HANDLER_THREADS
+    return options
 
 from PIL import Image
 from tokenizers import Tokenizer
@@ -38,6 +60,10 @@ from config_loader import CONFIG
 
 from collections import deque
 import tensorflow as tf
+
+tf.config.threading.set_intra_op_parallelism_threads(NPU_HANDLER_THREADS)
+tf.config.threading.set_inter_op_parallelism_threads(NPU_HANDLER_THREADS)
+
 from live_audio import AudioSettings, LiveAudioInput
 from yamnet_utils import (
     Detection,
@@ -253,7 +279,7 @@ class DinoEngine(InferenceBackend):
             return deployment.get_runner(device_target=get_device_target(device_str))
 
         print("[npu_handler] running dino inference on ONNX runtime...")
-        return ort.InferenceSession(str(model_path))
+        return ort.InferenceSession(str(model_path), sess_options=ort_session_options())
 
     @staticmethod
     def _preprocess_image(image_bgr: np.ndarray, size) -> np.ndarray:
@@ -494,7 +520,7 @@ class InternVLEngine(InferenceBackend):
             return ip1.get_runner(device_target=get_device_target(device), device_ids=device_ids)
 
         print("[npu_handler] loading model on ONNX runtime")
-        return ort.InferenceSession(str(model_path))
+        return ort.InferenceSession(str(model_path), sess_options=ort_session_options())
 
     @staticmethod
     def _preprocess_image(img: "Image.Image") -> np.ndarray:
@@ -1595,7 +1621,7 @@ def main():
     for engine in live_engines.values():
         engine.start()
 
-    server = HTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
+    server = ThreadingHTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
         "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, POST /infer/yoloe, "

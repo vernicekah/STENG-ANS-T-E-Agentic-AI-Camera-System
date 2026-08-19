@@ -245,18 +245,27 @@ class UnattendedObjectDetector:
 
     def mark_non_suspicious(self, key: tuple, frame_bgr: np.ndarray):
         """
-        Analyst confirms a detected object is harmless: bake it into the
-        background so it's no longer flagged, and stop tracking it as
-        'unattended' going forward. Mirrors the Background Update step
-        in Fig. 1.
+        Analyst confirms a detected object is harmless: bake just its bbox
+        region into the background so it's no longer flagged, and stop
+        tracking it as 'unattended' going forward. Mirrors the Background
+        Update step in Fig. 1, but scoped to this object's bbox rather than
+        replacing the whole background frame -- a full-frame replace would
+        also silently reset staticness tracking for every other contour
+        currently mid-confirmation elsewhere in view.
         """
         tracked = self.tracked.get(key)
         if tracked is None:
             return
         tracked.suspicious_state = "non_suspicious"
-        # replace background with current frame's gray version so this
-        # object's pixels become part of the new background
-        self.set_background(frame_bgr)
+        if self.bg_gray is None:
+            self.set_background(frame_bgr)
+            return
+        # same preprocessing set_background/_preprocess use, so the patch
+        # matches the rest of bg_gray's normalization -- just copied in over
+        # this object's bbox instead of the full frame
+        gray = self._preprocess(frame_bgr)
+        x, y, w, h = tracked.bbox
+        self.bg_gray[y:y + h, x:x + w] = gray[y:y + h, x:x + w]
 
     def mark_suspicious(self, key: tuple):
         tracked = self.tracked.get(key)

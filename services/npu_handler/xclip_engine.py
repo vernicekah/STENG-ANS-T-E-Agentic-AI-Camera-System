@@ -9,10 +9,16 @@ recompilation. Runs on CPU/GPU through transformers -- there is no MERA/NPU
 deployment for it.
 """
 
+import os
+
 import cv2
 import numpy as np
 import torch
 from transformers import XCLIPProcessor, XCLIPModel
+
+# Match the thread cap main.py sets for the other frameworks it loads
+# alongside torch in this process -- see NPU_HANDLER_THREADS in main.py.
+torch.set_num_threads(int(os.environ.get("NPU_HANDLER_THREADS", "4")))
 
 
 DEFAULT_PROMPTS = {

@@ -19,6 +19,7 @@ compiling/loading DINOv3 for the IP target.
 """
 
 import base64
+import os
 from pathlib import Path
 
 import cv2
@@ -28,6 +29,10 @@ import torchvision
 
 import mera
 from mera_models.utils import get_device_target, get_target
+
+# Match the thread cap main.py sets for the other frameworks it loads
+# alongside torch in this process -- see NPU_HANDLER_THREADS in main.py.
+torch.set_num_threads(int(os.environ.get("NPU_HANDLER_THREADS", "4")))
 
 from c2psa_detect_cpu import C2PSAandDetectCPU
 from dino_npu_glue import postprocess_dino_tokens, preprocess_for_dino_npu

@@ -15,12 +15,26 @@ restriction, so this just runs the model on CPU as-is.
 """
 
 import json
+import os
 from pathlib import Path
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 from transformers import VideoMAEImageProcessor
+
+# Match the thread cap main.py sets for every onnxruntime session in this
+# process -- see NPU_HANDLER_THREADS in main.py for why (torch/tensorflow/
+# onnxruntime all default to one worker thread per core, and uncapped that's
+# 3x oversubscription with all three loaded together).
+_NPU_HANDLER_THREADS = int(os.environ.get("NPU_HANDLER_THREADS", "4"))
+
+
+def _ort_session_options() -> ort.SessionOptions:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = _NPU_HANDLER_THREADS
+    options.inter_op_num_threads = _NPU_HANDLER_THREADS
+    return options
 
 
 class VideoMAECpuEngine:
@@ -41,7 +55,9 @@ class VideoMAECpuEngine:
 
         resolved = Path(model_path)
         if resolved.exists():
-            self.session = ort.InferenceSession(str(resolved), providers=["CPUExecutionProvider"])
+            self.session = ort.InferenceSession(
+                str(resolved), sess_options=_ort_session_options(), providers=["CPUExecutionProvider"]
+            )
             self._input_name = self.session.get_inputs()[0].name
             self.processor = VideoMAEImageProcessor.from_pretrained(self.PREPROCESSOR_MODEL_ID)
             print(f"[npu_handler] loaded videomae model from {resolved} classes={self.classes}")

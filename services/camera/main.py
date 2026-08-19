@@ -45,6 +45,7 @@ CLIP_FPS = float(os.environ.get("CLIP_FPS", _cam_cfg.get("clip_fps")))
 CLIP_DURATION_SEC = float(os.environ.get("CLIP_DURATION_SEC", _cam_cfg.get("clip_duration_sec")))
 CAPTURE_DELAY_SEC = float(os.environ.get("CAPTURE_DELAY_SEC", _cam_cfg.get("capture_delay_sec")))
 CLIP_RETENTION_DAYS = float(os.environ.get("CLIP_RETENTION_DAYS", _cam_cfg.get("clip_retention_days")))
+CLIPS_MAX_SIZE_GB = float(os.environ.get("CLIPS_MAX_SIZE_GB", _cam_cfg.get("clips_max_size_gb")))
 CAMERA_ID = os.environ.get("CAMERA_ID", "Camera02")
 UPLOAD_TO_DASHBOARD = os.environ.get("UPLOAD_TO_DASHBOARD", "true").lower() in {"1", "true", "yes", "on"}
 DASHBOARD_API_BASE_URL = os.environ.get("DASHBOARD_API_BASE_URL", "http://192.168.0.100/api").rstrip("/")
@@ -56,6 +57,22 @@ _state = {"status": "starting", "last_update": None, "detail": {}}
 
 _latest_frame_lock = threading.Lock()
 _latest_frame_jpg = None
+
+# raw (unannotated) frame, kept for mark_non_suspicious() -- an "claimed"
+# verdict arrives on the OverlayHandler's own request thread, not the
+# capture_loop thread, so it needs some current frame to rebaseline the
+# detector's background against and can't just reuse the frame variable
+# capture_loop already has in scope.
+_latest_raw_frame_lock = threading.Lock()
+_latest_raw_frame = None
+
+# _unattended_detector's process_frame()/mark_non_suspicious() both mutate
+# its internal state (bg_gray, tracked) with no locking of their own.
+# capture_loop calls process_frame continuously on its own thread;
+# mark_non_suspicious can now be called from an OverlayHandler request
+# thread when a "claimed" verdict arrives -- this lock keeps those two
+# threads from touching the detector's state at the same time.
+_detector_lock = threading.Lock()
 
 _latest_overlay_lock = threading.Lock()
 _latest_overlay_clip_path = None
@@ -95,6 +112,16 @@ _unattended_detector = UnattendedObjectDetector(DetectorConfig(
     edge_close_kernel_size=_det_cfg.getint("edge_close_kernel_size"),
 ), verifier=_verifier)
 
+# tracked-object keys already reported to event_handler, so a still-static
+# object doesn't re-trigger every frame for as long as it stays confirmed.
+# key -> "pending" (reported, awaiting an operator verdict) or "ignore"
+# (operator confirmed it's benign, suppressed for good). A "claimed" verdict
+# removes the key entirely instead of storing a third state, so the same
+# spot is treated as brand new and can flag again -- see
+# receive_unattended_verdict() and report_unattended_objects() below.
+_unattended_state = {}
+_unattended_state_lock = threading.Lock()
+
 
 def set_status(status: str, **detail):
     with _state_lock:
@@ -110,6 +137,15 @@ def set_latest_frame(frame):
     if ok:
         with _latest_frame_lock:
             _latest_frame_jpg = buf.tobytes()
+
+
+def set_latest_raw_frame(frame):
+    """Stash the most recently captured raw (unannotated) frame, for
+    mark_non_suspicious() when a "claimed" verdict arrives off-thread.
+    """
+    global _latest_raw_frame
+    with _latest_raw_frame_lock:
+        _latest_raw_frame = frame
 
 
 def save_overlay_clip(frames):
@@ -286,11 +322,79 @@ def _post_json(url, payload, timeout=5):
         return json.loads(response.read().decode("utf-8"))
 
 
-def send_frame_to_event_handler(frame, timeout=5):
+def send_frame_to_event_handler(frame, unattended_keys=None, timeout=5):
     """POST a single captured frame to event_handler, which republishes it
-    to Kafka and runs downstream detection.
+    to Kafka and runs downstream detection. `unattended_keys` (grid_x,
+    grid_y) tuples, when given, let event_handler surface which objects this
+    frame is reporting so an operator's later ignore/claimed verdict can be
+    matched back to them.
     """
-    return _post_json(EVENT_HANDLER_URL, {"image_b64": _encode_image_b64(frame)}, timeout=timeout)
+    body = {"image_b64": _encode_image_b64(frame)}
+    if unattended_keys:
+        body["unattended_keys"] = [list(key) for key in unattended_keys]
+    return _post_json(EVENT_HANDLER_URL, body, timeout=timeout)
+
+
+def report_unattended_objects(frame, unattended):
+    """Forward newly-confirmed unattended objects to event_handler.
+
+    `unattended` keeps listing a tracked object every frame for as long as
+    it stays confirmed, so this only acts on keys with no state yet -- keys
+    already "pending" (awaiting a verdict) or "ignore" (operator confirmed
+    benign) are skipped. A "claimed" verdict deletes the key from
+    _unattended_state entirely (see receive_unattended_verdict), so the same
+    spot reads as brand new here and can be reported again.
+    """
+    with _unattended_state_lock:
+        new_keys = [obj["key"] for obj in unattended if obj["key"] not in _unattended_state]
+        for key in new_keys:
+            _unattended_state[key] = "pending"
+    if not new_keys:
+        return
+    try:
+        send_frame_to_event_handler(frame, unattended_keys=new_keys)
+        print(f"[camera] reported {len(new_keys)} new unattended object(s) to event_handler")
+    except Exception as exc:
+        # the report never reached event_handler, so there's nothing for an
+        # operator to act on -- undo the pending mark so it gets retried
+        # instead of being stuck unreportable forever
+        with _unattended_state_lock:
+            for key in new_keys:
+                if _unattended_state.get(key) == "pending":
+                    del _unattended_state[key]
+        print(f"[camera] failed to report unattended object to event_handler: {exc}")
+
+
+def receive_unattended_verdict(key, verdict):
+    """Apply an operator's ignore/claimed verdict (relayed by event_handler
+    from OPERATOR_DECISIONS_TOPIC).
+
+    "ignore": permanent, region-agnostic suppression -- this exact key never
+    reports again, regardless of what shows up there later. Handled purely
+    via _unattended_state; the detector itself isn't touched, since a
+    genuinely different future object in the same spot should still be free
+    to look different from the background and get flagged on its own merits.
+
+    "claimed": this specific object has been dealt with. Bakes its bbox into
+    the detector's background (mark_non_suspicious) so it stops reading as
+    foreground, then evicts the key from _unattended_state -- if something
+    new is later dropped in the same spot, that creates a fresh diff against
+    the now-updated background and reports as a new detection.
+    """
+    key = tuple(key)
+    if verdict == "ignore":
+        with _unattended_state_lock:
+            _unattended_state[key] = "ignore"
+    elif verdict == "claimed":
+        with _latest_raw_frame_lock:
+            frame = _latest_raw_frame
+        if frame is not None:
+            with _detector_lock:
+                _unattended_detector.mark_non_suspicious(key, frame)
+        with _unattended_state_lock:
+            _unattended_state.pop(key, None)
+    else:
+        raise ValueError(f"unknown verdict {verdict!r}")
 
 
 def send_clip_to_event_handler(clip_path, timeout=10):
@@ -353,27 +457,27 @@ def upload_clip_to_dashboard(clip_path, event_id, recorded_at, timeout=30):
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
+## ===== Depreciated ====
+# def send_image_to_npu(image, timeout=5):
+#     """Manual/debug helper: POST a frame straight to npu_handler instead of
+#     going through event_handler.
+#     """
+#     try:
+#         return _post_json(NPU_HANDLER_URL, {"image_b64": _encode_image_b64(image)}, timeout=timeout)
+#     except Exception as exc:
+#         return {"status": "error", "message": str(exc)}
 
-def send_image_to_npu(image, timeout=5):
-    """Manual/debug helper: POST a frame straight to npu_handler instead of
-    going through event_handler.
-    """
-    try:
-        return _post_json(NPU_HANDLER_URL, {"image_b64": _encode_image_b64(image)}, timeout=timeout)
-    except Exception as exc:
-        return {"status": "error", "message": str(exc)}
 
-
-def send_clip_to_npu(frames, timeout=5):
-    """Manual/debug helper: POST a sequence of frames to npu_handler's
-    clip-based route (VideoMAE action recognition).
-    """
-    try:
-        frames_b64 = [_encode_image_b64(frame) for frame in frames]
-        return _post_json(NPU_VIDEOMAE_URL, {"frames_b64": frames_b64}, timeout=timeout)
-    except Exception as exc:
-        return {"status": "error", "message": str(exc)}
-
+# def send_clip_to_npu(frames, timeout=5):
+#     """Manual/debug helper: POST a sequence of frames to npu_handler's
+#     clip-based route (VideoMAE action recognition).
+#     """
+#     try:
+#         frames_b64 = [_encode_image_b64(frame) for frame in frames]
+#         return _post_json(NPU_VIDEOMAE_URL, {"frames_b64": frames_b64}, timeout=timeout)
+#     except Exception as exc:
+#         return {"status": "error", "message": str(exc)}
+#========================
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -446,7 +550,12 @@ class OverlayHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path != "/overlay":
+        routes = {
+            "/overlay": self._handle_overlay,
+            "/unattended/verdict": self._handle_unattended_verdict,
+        }
+        handler = routes.get(self.path)
+        if handler is None:
             self.send_response(404)
             self.end_headers()
             return
@@ -454,18 +563,10 @@ class OverlayHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         try:
             payload = json.loads(self.rfile.read(length))
-            frames = []
-            for frame_b64 in payload["frames_b64"]:
-                buf = np.frombuffer(base64.b64decode(frame_b64), dtype=np.uint8)
-                frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-                if frame is not None:
-                    frames.append(frame)
-            save_overlay_clip(frames)
-            print(f"[camera] received {len(frames)} overlay frames, saved to {OVERLAY_CLIPS_DIR}/latest.mp4")
-            response = {"status": "success"}
+            response = handler(payload)
             status_code = 200
         except Exception as exc:
-            print(f"[camera] /overlay failed: {exc}")
+            print(f"[camera] {self.path} failed: {exc}")
             response = {"status": "error", "message": str(exc)}
             status_code = 400
 
@@ -475,6 +576,22 @@ class OverlayHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _handle_overlay(self, payload):
+        frames = []
+        for frame_b64 in payload["frames_b64"]:
+            buf = np.frombuffer(base64.b64decode(frame_b64), dtype=np.uint8)
+            frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            if frame is not None:
+                frames.append(frame)
+        save_overlay_clip(frames)
+        print(f"[camera] received {len(frames)} overlay frames, saved to {OVERLAY_CLIPS_DIR}/latest.mp4")
+        return {"status": "success"}
+
+    def _handle_unattended_verdict(self, payload):
+        receive_unattended_verdict(payload["key"], payload["verdict"])
+        print(f"[camera] applied unattended verdict key={payload['key']} verdict={payload['verdict']}")
+        return {"status": "success"}
 
     def log_message(self, *args):
         pass
@@ -490,7 +607,7 @@ def serve_http():
 def serve_overlay_http():
     server = ThreadingHTTPServer(("0.0.0.0", OVERLAY_STREAM_PORT), OverlayHandler)
     server.daemon_threads = True
-    print(f"[camera] overlay listening on :{OVERLAY_STREAM_PORT} (GET /stream, POST /overlay)")
+    print(f"[camera] overlay listening on :{OVERLAY_STREAM_PORT} (GET /stream, POST /overlay, POST /unattended/verdict)")
     server.serve_forever()
 
 
@@ -512,6 +629,27 @@ def prune_old_clips(max_age_days=CLIP_RETENTION_DAYS):
             print(f"[camera] removed {folder_path} (older than {max_age_days} days)")
 
 
+def prune_clips_by_size(max_size_gb=CLIPS_MAX_SIZE_GB):
+    """Delete oldest clip files under CLIPS_DIR until total size <= max_size_gb."""
+    if not os.path.isdir(CLIPS_DIR):
+        return
+    max_bytes = max_size_gb * 1024**3
+    files = []
+    for root, _dirs, names in os.walk(CLIPS_DIR):
+        for name in names:
+            path = os.path.join(root, name)
+            files.append((os.path.getmtime(path), path, os.path.getsize(path)))
+    files.sort()  # oldest first
+
+    total = sum(size for _mtime, _path, size in files)
+    for _mtime, path, size in files:
+        if total <= max_bytes:
+            break
+        os.remove(path)
+        total -= size
+        print(f"[camera] removed {path} ({max_size_gb}GB clips cap)")
+
+
 def capture_loop(cap):
     clips_saved = 0
     start_time = time.time()
@@ -522,8 +660,11 @@ def capture_loop(cap):
             while time.time() - clip_start < CLIP_DURATION_SEC:
                 frame = capture_image(cap)
                 frames.append(frame)
-                annotated, _unattended = _unattended_detector.process_frame(frame)
+                set_latest_raw_frame(frame)
+                with _detector_lock:
+                    annotated, unattended = _unattended_detector.process_frame(frame)
                 set_latest_frame(annotated)
+                report_unattended_objects(frame, unattended)
                 time.sleep(CAPTURE_INTERVAL_SEC)
 
             elapsed = time.time() - clip_start
@@ -546,6 +687,7 @@ def capture_loop(cap):
             clips_saved += 1
             set_status("running", clips_saved=clips_saved, last_clip=path, last_capture_at=time.time())
             print(f"[camera] saved {CLIP_DURATION_SEC}s clip to {path}")
+            prune_clips_by_size()
             if time.time() - start_time > 24 * 3600:  # only prune once per day
                 start_time = time.time()
                 prune_old_clips()
@@ -561,8 +703,11 @@ def capture_loop(cap):
             delay_start = time.time()
             while time.time() - delay_start < CAPTURE_DELAY_SEC:
                 frame = capture_image(cap)
-                annotated, _unattended = _unattended_detector.process_frame(frame)
+                set_latest_raw_frame(frame)
+                with _detector_lock:
+                    annotated, unattended = _unattended_detector.process_frame(frame)
                 set_latest_frame(annotated)
+                report_unattended_objects(frame, unattended)
                 time.sleep(CAPTURE_INTERVAL_SEC)
 
 

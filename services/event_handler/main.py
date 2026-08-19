@@ -8,7 +8,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from kafka import KafkaProducer
+from kafka import KafkaConsumer, KafkaProducer
 
 from video_helper import extract_clip_frames_b64
 from audio_helper import clip_has_audio, extract_clip_audio_f32
@@ -19,6 +19,12 @@ CAMERA_TOPIC = os.environ.get("CAMERA_TOPIC", CONFIG.get("kafka", "camera_topic"
 CLIPS_TOPIC = os.environ.get("CLIPS_TOPIC", CONFIG.get("kafka", "clips_topic"))
 EVENTS_TOPIC = os.environ.get("EVENTS_TOPIC", CONFIG.get("kafka", "events_topic"))
 ALERTS_TOPIC = os.environ.get("ALERTS_TOPIC", CONFIG.get("kafka", "alerts_topic"))
+# a human operator's ignore/claimed decision on an unattended-object report,
+# published by whatever reviews camera's /activity/stream (dashboard, etc.)
+# -- see operator_decisions_worker() below
+OPERATOR_DECISIONS_TOPIC = os.environ.get(
+    "OPERATOR_DECISIONS_TOPIC", CONFIG.get("kafka", "operator_decisions_topic")
+)
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", CONFIG.get("kafka", "bootstrap_servers"))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", CONFIG.get("server", "service_port")))
 NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_url"))
@@ -29,6 +35,9 @@ NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_YAMNET_URL = os.environ.get("NPU_YAMNET_URL", CONFIG.get("npu", "yamnet_url"))
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
+CAMERA_UNATTENDED_VERDICT_URL = os.environ.get(
+    "CAMERA_UNATTENDED_VERDICT_URL", CONFIG.get("camera", "unattended_verdict_url")
+)
 # raw clip bytes published to CLIPS_TOPIC routinely exceed Kafka's 1MB
 # default message size; must be raised together with the broker's own
 # message.max.bytes (see main()).
@@ -154,9 +163,17 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             data = base64.b64decode(payload[field])
             camera_id = payload.get("camera_id")
+            # present only on /frames, when camera is reporting a
+            # newly-confirmed unattended object -- surfaced here so whatever
+            # reviews /activity/stream has the key to reference when it
+            # publishes an ignore/claimed verdict to OPERATOR_DECISIONS_TOPIC
+            unattended_keys = payload.get("unattended_keys")
 
             add_to_internal_buffer(data, kind=kind) # kind = "clip" or "frame" depend on the route received from camera
-            publish_activity("in", source="camera", kind=kind, bytes=len(data))
+            publish_activity(
+                "in", source="camera", kind=kind, bytes=len(data),
+                **({"unattended_keys": unattended_keys} if unattended_keys else {}),
+            )
             # raw frame/clip bytes go straight onto Kafka too, decoupled from
             # the npu inference path below -- camera_id (when the camera
             # sends one, currently only /clips does) keys the message so a
@@ -281,6 +298,27 @@ def send_overlay_clip_to_camera(frames_b64, timeout=10):
             pass
     except Exception as exc:
         print(f"[event_handler] Failed to send overlay clip to camera: {exc}")
+
+
+def send_unattended_verdict_to_camera(key, verdict, timeout=5):
+    """POST an operator's ignore/claimed decision back to camera's
+    /unattended/verdict route, keyed by the same (grid_x, grid_y) tuple
+    camera used when it first reported the object. "ignore" makes camera
+    suppress that spot for good; "claimed" clears it so a later object in
+    the same spot can flag again.
+    """
+    try:
+        payload = json.dumps({"key": list(key), "verdict": verdict}).encode("utf-8")
+        request = urllib.request.Request(
+            CAMERA_UNATTENDED_VERDICT_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=timeout):
+            pass
+    except Exception as exc:
+        print(f"[event_handler] Failed to send unattended verdict to camera: {exc}")
 
 
 def raise_severity_alerts(kind, videomae_result, xclip_result):
@@ -446,6 +484,51 @@ def kafka_connect_worker():
             backoff = min(backoff * 2, 60)
 
 
+def operator_decisions_worker():
+    """Consume OPERATOR_DECISIONS_TOPIC (a human reviewer's ignore/claimed
+    call on an unattended-object report, published by whatever reads
+    /activity/stream) and relay each verdict to camera. Same
+    connect-with-backoff shape as kafka_connect_worker, since KafkaConsumer(
+    ...) also raises synchronously against an unreachable broker.
+
+    Each message is expected to be JSON: {"key": [grid_x, grid_y],
+    "verdict": "ignore" | "claimed"}.
+    """
+    backoff = 5
+    consumer = None
+    while not _shutdown_event.is_set():
+        try:
+            if consumer is None:
+                consumer = KafkaConsumer(
+                    OPERATOR_DECISIONS_TOPIC,
+                    bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                    auto_offset_reset="latest",
+                    group_id="event_handler",
+                    consumer_timeout_ms=1000,  # so the loop can re-check _shutdown_event
+                )
+                print(f"[event_handler] consuming operator decisions from '{OPERATOR_DECISIONS_TOPIC}'")
+            for message in consumer:
+                try:
+                    decision = json.loads(message.value)
+                    key = decision["key"]
+                    verdict = decision["verdict"]
+                except (KeyError, ValueError, TypeError) as exc:
+                    print(f"[event_handler] malformed operator decision, dropping: {exc}")
+                    continue
+                print(f"[event_handler] operator verdict key={key} verdict={verdict}")
+                send_unattended_verdict_to_camera(key, verdict)
+                if _shutdown_event.is_set():
+                    break
+            backoff = 5  # consumer loop exited cleanly (just the 1s poll timeout) -- reset backoff
+        except Exception as exc:
+            print(f"[event_handler] operator decisions consumer error ({exc}), reconnecting in {backoff}s")
+            consumer = None
+            _shutdown_event.wait(backoff)
+            backoff = min(backoff * 2, 60)
+    if consumer is not None:
+        consumer.close()
+
+
 def main():
     set_status("running")
 
@@ -453,6 +536,9 @@ def main():
 
     worker = threading.Thread(target=npu_worker, daemon=True)
     worker.start()
+
+    decisions_worker = threading.Thread(target=operator_decisions_worker, daemon=True)
+    decisions_worker.start()
 
     server = ThreadingHTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     server.daemon_threads = True  # don't let a lingering /activity/stream connection block shutdown
@@ -471,6 +557,7 @@ def main():
         print("[event_handler] shutting down...")
         _shutdown_event.set()
         worker.join(timeout=5)
+        decisions_worker.join(timeout=5)
         server.server_close()
         if Handler.producer is not None:
             Handler.producer.close()
