@@ -1,0 +1,21 @@
+{
+  "video": "/home/genai-pc-1/Desktop/STENG-ANS-T-E-Agentic-AI-Camera-System/webcam_20260819_141412.mp4",
+  "base_url": "http://localhost:8084",
+  "started_at": 1787120496.8545587,
+  "routes": {
+    "fusion": {
+      "passed": false,
+      "wall_ms": 3.971576690673828,
+      "response": {
+        "status": "success",
+        "mode": "placeholder",
+        "outputs": {
+          "error": "Have not enough available Sakura Card"
+        },
+        "latency_ms": 2.405405044555664
+      }
+    }
+  },
+  "passed": 0,
+  "total": 1
+}

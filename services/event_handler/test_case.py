@@ -31,7 +31,7 @@ from functools import partial
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
-from services.event_handler.video_helper import decode_clip_frames, encode_frame_b64, extract_clip_frames_b64
+from video_helper import decode_clip_frames, encode_frame_b64, extract_clip_frames_b64
 
 DEFAULT_VIDEO = Path(__file__).parent / "test_case" / "fight.mp4"
 DEFAULT_BASE_URL = os.environ.get("NPU_HANDLER_BASE_URL", "http://localhost:8084")
@@ -101,6 +101,15 @@ def test_xclip(base_url, frame_b64, frames_b64):
 @register("videomae")
 def test_videomae(base_url, frame_b64, frames_b64):
     return post_json(f"{base_url}/infer/videomae", {"frames_b64": frames_b64}, timeout=120)
+
+
+@register("fusion")
+def test_fusion(base_url, frame_b64, frames_b64):
+    # image_b64 (single representative frame), not frames_b64 -- FusionEngine
+    # overrides infer_clip to run its full DINO+YOLO pipeline on every frame
+    # individually, so a frames_b64 clip here would mean hundreds of full
+    # forward passes instead of one.
+    return post_json(f"{base_url}/infer/fusion", {"image_b64": frame_b64}, timeout=120)
 
 
 def check_health(base_url):

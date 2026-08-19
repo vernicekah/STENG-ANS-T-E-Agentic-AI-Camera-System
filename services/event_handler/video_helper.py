@@ -67,13 +67,16 @@ def extract_clip_frames_b64(clip_bytes):
     return [encode_frame_b64(frame) for frame in decode_clip_frames(clip_bytes)]
 
 
-def motion_centered_frames(frames, num_frames, probe_count=_PROBE_COUNT):
-    """Pick `num_frames` frames from `frames` (raw BGR frames, as returned by
-    `decode_clip_frames`) centered on the window of highest motion.
+def _motion_centered_indices(frames, num_frames, probe_count=_PROBE_COUNT):
+    """Indices of `num_frames` frames from `frames` (raw BGR, as returned by
+    decode_clip_frames) centered on the window of highest motion -- shared by
+    motion_centered_frames() (RGB output, for local embedding use) and
+    motion_centered_frames_b64() (jpg/base64, for sending over the wire) so
+    the two can't drift apart on what "centered on the motion" means.
     """
     total = len(frames)
     if total < probe_count:
-        return uniform_frames(frames, num_frames)
+        return np.linspace(0, max(total - 1, 0), num_frames, dtype=int)
 
     probe_indices = np.linspace(0, total - 1, probe_count, dtype=int)
     grays = [cv2.cvtColor(frames[idx], cv2.COLOR_BGR2GRAY) for idx in probe_indices]
@@ -85,33 +88,37 @@ def motion_centered_frames(frames, num_frames, probe_count=_PROBE_COUNT):
 
     win = max(1, num_frames)
     if len(diffs) < win:
-        return uniform_frames(frames, num_frames)
+        return np.linspace(0, max(total - 1, 0), num_frames, dtype=int)
     cum = np.convolve(diffs, np.ones(win), mode="valid")
     center_start = int(np.argmax(cum))
 
     start_frame = int(probe_indices[center_start])
     end_frame = int(probe_indices[min(center_start + win, probe_count - 1)])
-    window_indices = np.linspace(start_frame, max(end_frame, start_frame + 1), num_frames, dtype=int)
+    return np.linspace(start_frame, max(end_frame, start_frame + 1), num_frames, dtype=int)
 
-    picked = [cv2.cvtColor(frames[idx], cv2.COLOR_BGR2RGB) for idx in window_indices]
+
+def motion_centered_frames(frames, num_frames, probe_count=_PROBE_COUNT):
+    """Pick `num_frames` frames from `frames` (raw BGR frames, as returned by
+    `decode_clip_frames`) centered on the window of highest motion, converted
+    to RGB for local embedding use (classify_clip).
+    """
+    indices = _motion_centered_indices(frames, num_frames, probe_count)
+    picked = [cv2.cvtColor(frames[idx], cv2.COLOR_BGR2RGB) for idx in indices]
     while len(picked) < num_frames:
         picked.append(picked[-1] if picked else np.zeros((224, 224, 3), dtype=np.uint8))
     return picked[:num_frames]
 
 
-def uniform_frames(frames, num_frames):
-    """Pick `num_frames` evenly spaced frames from `frames` (raw BGR frames,
-    as returned by `_decode_clip_frames`).
+def motion_centered_frames_b64(clip_bytes, num_frames=_NUM_FRAMES, probe_count=_PROBE_COUNT):
+    """Decode a clip and jpg/base64-encode `num_frames` frames centered on
+    its highest-motion window (BGR preserved, unlike motion_centered_frames)
+    -- for sending frames_b64 to npu_handler's videomae/xclip routes, whose
+    action classification cares about the moment something happens rather
+    than the whole clip uniformly.
     """
-    total = len(frames)
-    indices = np.linspace(0, max(total - 1, 0), num_frames, dtype=int)
-    picked = [cv2.cvtColor(frames[idx], cv2.COLOR_BGR2RGB) for idx in indices] if total else []
-    if not picked:
-        print("  WARNING: could not decode any frames from clip -- using a black frame.")
-        picked = [np.zeros((224, 224, 3), dtype=np.uint8)]
-    while len(picked) < num_frames:
-        picked.append(picked[-1])
-    return picked[:num_frames]
+    frames = decode_clip_frames(clip_bytes)
+    indices = _motion_centered_indices(frames, num_frames, probe_count)
+    return [encode_frame_b64(frames[idx]) for idx in indices]
 
 
 def classify_clip(clip_bytes, model, processor, device, num_frames=_NUM_FRAMES, prompts=None):

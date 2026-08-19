@@ -141,6 +141,40 @@ def track_frames(
     return annotated_frames, closed
 
 
+def track_violations(annotated_frames, tracks):
+    """Collapse track_frames() output into one violation per non-excluded
+    track that never locked compliant -- so a person seen across many
+    frames of one clip counts once, not once per frame. Reports what they
+    were missing as of the last frame the track appears in.
+
+    Returns [{"track_id", "bbox", "missing": ["helmet", "vest"], "frame_count"}]
+    """
+    last_person_by_track = {}
+    for frame in annotated_frames:
+        for person in frame["people"]:
+            last_person_by_track[person["track_id"]] = person
+
+    violations = []
+    for t in tracks:
+        if t["excluded"] or t["locked_compliant"]:
+            continue
+        person = last_person_by_track.get(t["id"])
+        if person is None:
+            continue
+        missing = []
+        if not person["has_helmet"]:
+            missing.append("helmet")
+        if not person["has_vest"]:
+            missing.append("vest")
+        violations.append({
+            "track_id": t["id"],
+            "bbox": person["bbox"],
+            "missing": missing,
+            "frame_count": t["frame_count"],
+        })
+    return violations
+
+
 def annotate_frame(image_bgr, detections, people, helmet_min_conf=HELMET_MIN_CONF):
     """Draw one frame's yoloe detections + tracked people onto image_bgr in
     place (and return it). helmet/vest boxes get their own color; a

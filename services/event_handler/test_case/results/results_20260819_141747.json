@@ -1,0 +1,61 @@
+{
+  "video": "/home/genai-pc-1/Desktop/STENG-ANS-T-E-Agentic-AI-Camera-System/webcam_20260819_141432.mp4",
+  "base_url": "http://localhost:8084",
+  "started_at": 1787120263.6263373,
+  "routes": {
+    "xclip": {
+      "passed": true,
+      "wall_ms": 1916.4488315582275,
+      "response": {
+        "status": "success",
+        "mode": "xclip",
+        "outputs": {
+          "label": "throw",
+          "scores": {
+            "fall": 0.1092466413974762,
+            "fight": 0.0016652174526825547,
+            "run": 0.009192368015646935,
+            "shoot": 0.12346701323986053,
+            "throw": 0.7564288377761841
+          }
+        },
+        "latency_ms": 1395.3454494476318
+      }
+    },
+    "videomae": {
+      "passed": true,
+      "wall_ms": 1811.7940425872803,
+      "response": {
+        "status": "success",
+        "mode": "videomae",
+        "outputs": {
+          "predictions": [
+            {
+              "label": "normal",
+              "score": 0.379798024892807
+            },
+            {
+              "label": "run",
+              "score": 0.15964293479919434
+            },
+            {
+              "label": "fall",
+              "score": 0.1122991293668747
+            },
+            {
+              "label": "explosion",
+              "score": 0.1014280840754509
+            },
+            {
+              "label": "shoot",
+              "score": 0.08029107749462128
+            }
+          ]
+        },
+        "latency_ms": 1652.3423194885254
+      }
+    }
+  },
+  "passed": 2,
+  "total": 2
+}

@@ -12,8 +12,9 @@ import cv2
 import numpy as np
 from kafka import KafkaConsumer, KafkaProducer
 
-from video_helper import decode_clip_frames, extract_clip_frames_b64
+from video_helper import decode_clip_frames, extract_clip_frames_b64, motion_centered_frames_b64
 from audio_helper import clip_has_audio, extract_clip_audio_f32
+from ppe_tracking import track_frames, track_violations
 import severity
 from config_loader import CONFIG
 
@@ -320,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def send_to_npu(data, kind="frame", url=None, engine="yoloe"):
+def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=False):
     """POST data to one of npu_handler's /infer/* routes.
 
     Single frames go through the image_b64 field; clips are decoded into
@@ -331,11 +332,19 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe"):
     pipeline has always called); pass NPU_VIDEOMAE_URL/NPU_XCLIP_URL to hit
     those engines instead -- both require frames_b64, so only call them with
     kind="clip".
+
+    `motion_centered=True` sends only the clip's highest-motion window (see
+    video_helper.motion_centered_frames_b64) instead of every decoded frame
+    -- pass this for videomae/xclip, whose action classification cares about
+    the moment something happens, not the whole clip. Leave it False for
+    yoloe: PPE tracking (ppe_tracking.track_frames) needs every frame for
+    frame-to-frame continuity when tracking people across the clip.
     """
     url = url or NPU_HANDLER_URL
     try:
         if kind == "clip":
-            body = {"frames_b64": extract_clip_frames_b64(data)}
+            frames_b64 = motion_centered_frames_b64(data) if motion_centered else extract_clip_frames_b64(data)
+            body = {"frames_b64": frames_b64}
         else:
             body = {"image_b64": base64.b64encode(data).decode("ascii")}
 
@@ -467,30 +476,107 @@ def raise_severity_alerts(kind, videomae_result, xclip_result):
     publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
 
 
-def raise_ppe_warning(kind, yoloe_result):
-    """Run severity.check_ppe() over this frame/clip's yoloe detections and
-    publish a warning to ALERTS_TOPIC if any tracked person is missing a
-    helmet or vest. Requires "helmet"/"vest" in npu_handler's yoloe classes
-    (see YOLOE_CLASSES in npu_handler/config.cfg) -- without them, yoloe
-    never detects either and every person comes back non-compliant, see
-    severity.check_ppe's docstring.
+# how long a PPE violation flagged at roughly the same spot stays suppressed
+# before it's allowed to re-warn -- see _dedupe_ppe_violations().
+PPE_COOLDOWN_SEC = float(os.environ.get("PPE_COOLDOWN_SEC", 300))
+# bbox-center bucket size (px) used to decide "roughly the same spot" --
+# cheap position heuristic, not real re-identification, so two different
+# people crossing paths near the same spot within the cooldown can still be
+# conflated into one.
+PPE_GRID_SIZE_PX = float(os.environ.get("PPE_GRID_SIZE_PX", 150))
+
+_ppe_last_flagged = {}  # (grid_x, grid_y) -> last-flagged ts; only touched by npu_worker's thread, no lock needed
+
+
+def _ppe_grid_key(bbox):
+    x, y, w, h = bbox
+    cx, cy = x + w / 2, y + h / 2
+    return (int(cx // PPE_GRID_SIZE_PX), int(cy // PPE_GRID_SIZE_PX))
+
+
+def _dedupe_ppe_violations(violations, now):
+    """Drop violations whose bbox center falls in a grid cell already
+    flagged within the last PPE_COOLDOWN_SEC, so the same lingering
+    violator doesn't re-warn on every subsequent processed frame/clip while
+    still in view.
     """
-    verdict = severity.check_ppe(yoloe_result)
-    if verdict["compliant"] or verdict["person_count"] == 0:
+    stale_before = now - 2 * PPE_COOLDOWN_SEC
+    for key in [k for k, ts in _ppe_last_flagged.items() if ts < stale_before]:
+        del _ppe_last_flagged[key]
+
+    kept = []
+    for violation in violations:
+        key = _ppe_grid_key(violation["bbox"])
+        last_ts = _ppe_last_flagged.get(key)
+        if last_ts is not None and now - last_ts < PPE_COOLDOWN_SEC:
+            continue
+        _ppe_last_flagged[key] = now
+        kept.append(violation)
+    return kept
+
+
+def _frame_ppe_violations(detections):
+    """One frame's yoloe detections -> [{"bbox", "missing"}] for each
+    non-compliant person -- the single-frame equivalent of ppe_tracking's
+    per-clip track_violations(), used when yoloe_result has no frame
+    sequence to track across (kind="frame").
+    """
+    violations = []
+    for person in severity.compute_frame_compliance(detections):
+        if person["compliant"]:
+            continue
+        missing = []
+        if not person["has_helmet"]:
+            missing.append("helmet")
+        if not person["has_vest"]:
+            missing.append("vest")
+        violations.append({"bbox": person["bbox"], "missing": missing})
+    return violations
+
+
+def raise_ppe_warning(kind, yoloe_result):
+    """Check this frame/clip's yoloe detections for PPE non-compliance and
+    publish a warning to ALERTS_TOPIC for violations not already flagged
+    recently. Requires "helmet"/"vest" in npu_handler's yoloe classes (see
+    YOLOE_CLASSES in npu_handler/config.cfg) -- without them, yoloe never
+    detects either and every person comes back missing both.
+
+    Two dedupe layers:
+      - within a clip: ppe_tracking.track_frames()'s IoU tracking + streak
+        lock collapses the same person seen across many frames of one clip
+        into a single per-track verdict (see track_violations()), instead
+        of one violation per frame.
+      - across separate frames/clips: _dedupe_ppe_violations() suppresses
+        re-warning about a violation in roughly the same spot within
+        PPE_COOLDOWN_SEC.
+    """
+    if not yoloe_result:
         return
 
-    print(f"[event_handler] severity warning: ppe violations={len(verdict['violations'])} of {verdict['person_count']} people")
-    publish_activity(
-        "out", target="alerts", kind=kind, level="warning", source="ppe",
-        person_count=verdict["person_count"], violation_count=len(verdict["violations"]),
-    )
+    if yoloe_result.get("mode") == "yoloe_clip":
+        frames = [
+            {"frame_index": i, "detections": f.get("outputs", {}).get("detections", [])}
+            for i, f in enumerate(yoloe_result.get("frames", []))
+        ]
+        annotated_frames, tracks = track_frames(frames)
+        violations = track_violations(annotated_frames, tracks)
+    else:
+        violations = _frame_ppe_violations(yoloe_result.get("outputs", {}).get("detections", []))
+
+    if not violations:
+        return
+    violations = _dedupe_ppe_violations(violations, time.time())
+    if not violations:
+        return
+
+    print(f"[event_handler] severity warning: ppe violations={len(violations)} (post-dedupe)")
+    publish_activity("out", target="alerts", kind=kind, level="warning", source="ppe", violation_count=len(violations))
     alert_payload = {
         "ts": time.time(),
         "kind": kind,
         "level": "warning",
         "source": "ppe",
-        "person_count": verdict["person_count"],
-        "violations": verdict["violations"],
+        "violations": violations,
     }
     publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
 
@@ -553,12 +639,12 @@ def npu_worker():
 
         videomae_result = xclip_result = yamnet_result = None
         if kind == "clip":
-            videomae_result = send_to_npu(data, kind=kind, url=NPU_VIDEOMAE_URL, engine="videomae")
+            videomae_result = send_to_npu(data, kind=kind, url=NPU_VIDEOMAE_URL, engine="videomae", motion_centered=True)
             if videomae_result is not None:
                 print(f"[event_handler] videomae result: mode={videomae_result.get('mode')} "
                       f"predictions={videomae_result.get('outputs', {}).get('predictions')}")
 
-            xclip_result = send_to_npu(data, kind=kind, url=NPU_XCLIP_URL, engine="xclip")
+            xclip_result = send_to_npu(data, kind=kind, url=NPU_XCLIP_URL, engine="xclip", motion_centered=True)
             if xclip_result is not None:
                 print(f"[event_handler] xclip result: mode={xclip_result.get('mode')} "
                       f"label={xclip_result.get('outputs', {}).get('label')}")
