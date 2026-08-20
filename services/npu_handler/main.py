@@ -1037,6 +1037,13 @@ class Handler(BaseHTTPRequestHandler):
         return image
 
     @staticmethod
+    def _json_safe(value):
+        """Convert numpy types to plain Python so json.dumps succeeds."""
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        return value
+
+    @staticmethod
     def _resolve_yoloe_model_path(candidate: str) -> str:
         """Resolve a user-supplied model_path against the two allowed roots
         (the read-only bundled models dir, and the writable upload dir) and
@@ -1175,7 +1182,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = engine.infer(image, **extra_kwargs)
             latency_ms = (time.time() - start) * 1000
 
-            response = {"status": "success", **result, "latency_ms": latency_ms}
+            response = self._json_safe({"status": "success", **result, "latency_ms": latency_ms})
             set_status("running", last_infer_at=time.time(), latency_ms=latency_ms)
 
             body = json.dumps(response).encode("utf-8")
