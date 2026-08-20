@@ -114,6 +114,17 @@ Set via environment variables:
 | `YOLOE_CLASSES` | from `config.cfg` | Comma-separated open-vocabulary class prompts |
 | `XCLIP_MODEL_ID` | from `config.cfg` | HuggingFace model id (downloaded on first run) |
 | `XCLIP_DEVICE` | from `config.cfg` | `cpu` or a CUDA device string |
+| `WHISPER_MODEL_PATH` | `./models/deploy_whisper_base_en` | Whisper model (MERA deployment dir) |
+| `WHISPER_TARGET` / `WHISPER_DEVICE` | `ip` / `sakura2` | MERA target/device for Whisper |
+| `WHISPER_DEVICE_IDS` | unset | Comma-separated device ids, e.g. `0,1` |
+| `WHISPER_FLAGS` | `multi=False` | `flags_to_dict`-style string; `multi=True` sets `generate_kwargs={"language": ..., "task": "transcribe"}` |
+| `WHISPER_CONFIG_PATH` | `./config/live_config.yaml` | Reads the same `audio`/`live_inference` sections as YAMNet plus a `whisper` section (`pre_roll_s`, `post_roll_s`, `max_segment_s`, `min_segment_s`, `minimum_audio_level`) |
+| `WHISPER_WARMUP` | `true` | Run one dummy inference at startup |
+| `WHISPER_WARMUP_DURATION_S` | `1.0` | Length (seconds) of the warm-up silence clip |
+| `DISTILBERT_MODEL_PATH` | `./models/distilbert-finetuned` | Fine-tuned DistilBERT text-classifier directory |
+| `DISTILBERT_MAX_LENGTH` | `128` | Tokenizer truncation length |
+| `DISTILBERT_ALERT_THRESHOLD` | `0.80` | Minimum confidence (on a non-`normal` label) for `should_alert` |
+| `DISTILBERT_DEVICE` | auto (`cuda` if available, else `cpu`) | Torch device string |
 
 YOLOE, VideoMAE, and X-CLIP's settings all live in `config.cfg` (`[yoloe]`,
 `[videomae]`, `[xclip]` / `[xclip.prompts]` sections) so they can be edited
@@ -277,6 +288,53 @@ Response:
   "latency_ms": 210.5
 }
 ```
+
+### `GET /audio/whisper`
+
+Polls the background live-transcription loop's most recent result (mirrors
+`GET /audio/yamnet`'s polling shape). Whisper owns its own microphone
+capture, independent of YAMNet's, gated by a simple RMS-energy VAD
+(`whisper.minimum_audio_level` in `live_config.yaml`, default `0.01`)
+instead of YAMNet's classifier: a segment starts once a hop's audio level
+clears that threshold (prefixed with `whisper.pre_roll_s` of buffered
+audio), and finalizes after `whisper.post_roll_s` of silence or at
+`whisper.max_segment_s`, whichever comes first.
+
+Response while idle:
+```json
+{"status": "waiting_for_speech", "mode": "live_whisper", "transcript": ""}
+```
+
+Response after a segment is transcribed:
+```json
+{
+  "status": "running",
+  "mode": "live_whisper",
+  "segment_number": 3,
+  "duration_s": 2.4,
+  "audio_level": 0.043,
+  "transcript": "someone is on the loading dock",
+  "inference_ms": 610.2,
+  "classification": {
+    "text": "someone is on the loading dock",
+    "label": "intrusion",
+    "confidence": 0.91,
+    "scores": {"intrusion": 0.91, "normal": 0.06, "...": "..."},
+    "device": "cpu",
+    "alert_threshold": 0.8,
+    "should_alert": true
+  },
+  "timestamp": 1732000000.0
+}
+```
+`classification` is only present when `DISTILBERT_MODEL_PATH` resolved to a
+real model directory at startup and the transcript was non-empty; otherwise
+the transcript-only fields above are returned without it. `should_alert` is
+`true` when the predicted label isn't `"normal"` and its confidence clears
+`DISTILBERT_ALERT_THRESHOLD`. If the audio level never clears
+`minimum_audio_level`, the segment is returned as
+`{"status": "skipped_silence", "transcript": ""}` instead of being
+transcribed.
 
 ### Error responses
 

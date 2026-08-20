@@ -16,6 +16,7 @@ from video_helper import decode_clip_frames, extract_clip_frames_b64, motion_cen
 from audio_helper import clip_has_audio, extract_clip_audio_f32
 from ppe_tracking import track_frames, track_violations
 import severity
+from action_fusion import get_fusion
 from config_loader import CONFIG
 
 CAMERA_TOPIC = os.environ.get("CAMERA_TOPIC", CONFIG.get("kafka", "camera_topic"))
@@ -655,6 +656,15 @@ def npu_worker():
                       f"detections={[d.get('class_name') for d in yamnet_result.get('detections', [])]}")
 
             raise_severity_alerts(kind, videomae_result, xclip_result)
+
+            fusion_verdict = get_fusion().update(videomae_result, xclip_result)
+            print(f"[event_handler] action_fusion: predicted={fusion_verdict['predicted_class']} "
+                  f"scores={ {k: round(v, 3) for k, v in fusion_verdict['scores'].items()} } "
+                  f"window={fusion_verdict['window_size']}")
+            publish_activity(
+                "out", target="action_fusion", kind=kind,
+                predicted_class=fusion_verdict["predicted_class"], scores=fusion_verdict["scores"],
+            )
 
         event_type = determine_event_type(kind, videomae_result, xclip_result, yamnet_result)
         if event_type is not None:
