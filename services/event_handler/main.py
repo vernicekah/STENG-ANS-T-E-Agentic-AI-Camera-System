@@ -225,6 +225,32 @@ def publish_to_kafka(producer, topic, value, key=None):
 _activity_subscribers_lock = threading.Lock()
 _activity_subscribers = set()
 
+_prediction_subscribers_lock = threading.Lock()
+_prediction_subscribers = set()
+
+
+def publish_prediction(engine: str, kind: str, result: dict):
+    """Broadcast one model's full raw result to any /predictions/stream
+    listeners, right after it comes back from npu_handler.
+
+    Unlike /activity/stream (which only carries mode/latency_ms for the same
+    calls, for traffic observability), this carries the actual prediction
+    content -- labels, detections, transcript, internvl text, etc. -- so an
+    external live-monitor script can show what every model actually said, in
+    real time, without needing to consume Kafka.
+    """
+    if result is None:
+        return
+    event = {"ts": time.time(), "engine": engine, "kind": kind, "result": result}
+    with _prediction_subscribers_lock:
+        subscribers = list(_prediction_subscribers)
+    for subscriber in subscribers:
+        try:
+            subscriber.put_nowait(event)
+        except queue.Full:
+            with _prediction_subscribers_lock:
+                _prediction_subscribers.discard(subscriber)
+
 
 def publish_activity(direction: str, **fields):
     """Broadcast an in/out traffic event to any /activity/stream listeners.
@@ -253,6 +279,8 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_health()
         elif self.path == "/activity/stream":
             self._serve_activity_stream()
+        elif self.path == "/predictions/stream":
+            self._serve_predictions_stream()
         else:
             self.send_response(404)
             self.end_headers()
@@ -289,6 +317,33 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             with _activity_subscribers_lock:
                 _activity_subscribers.discard(subscriber)
+
+    def _serve_predictions_stream(self):
+        """SSE feed of every model's raw result (internvl, yoloe, videomae,
+        xclip, yamnet, whisper) as soon as it comes back -- see
+        publish_prediction(). Separate from /activity/stream so a monitor
+        that only cares about "what did the models say" isn't drowned out by
+        traffic bookkeeping events (buffer drops, overlay sends, etc.).
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        subscriber = queue.Queue(maxsize=100)
+        with _prediction_subscribers_lock:
+            _prediction_subscribers.add(subscriber)
+        try:
+            while True:
+                event = subscriber.get()
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with _prediction_subscribers_lock:
+                _prediction_subscribers.discard(subscriber)
 
     def do_POST(self):
         routes = {
@@ -407,6 +462,7 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=Fa
                 "in", source="npu_handler", engine=engine, kind=kind,
                 mode=result.get("mode"), latency_ms=result.get("latency_ms"),
             )
+            publish_prediction(engine, kind, result)
             return result
     except Exception as exc:
         set_status("degraded", reason=f"Failed to send to NPU ({engine}): {exc}")
@@ -452,6 +508,7 @@ def call_internvl(data, kind="frame"):
                 "in", source="npu_handler", engine="internvl", kind=kind,
                 mode=result.get("mode"), latency_ms=result.get("latency_ms"),
             )
+            publish_prediction("internvl", kind, result)
             return result
     except Exception as exc:
         publish_activity("in", source="npu_handler", engine="internvl", kind=kind, error=str(exc))
@@ -480,6 +537,7 @@ def _post_waveform_to_npu(url, waveform_bytes, engine):
                 "in", source="npu_handler", engine=engine, kind="clip",
                 mode=result.get("mode"), latency_ms=result.get("latency_ms"),
             )
+            publish_prediction(engine, "clip", result)
             return result
     except Exception as exc:
         publish_activity("in", source="npu_handler", engine=engine, kind="clip", error=str(exc))
@@ -815,8 +873,11 @@ def npu_worker():
 
             xclip_result = send_to_npu(data, kind=kind, url=NPU_XCLIP_URL, engine="xclip", motion_centered=True)
             if xclip_result is not None:
+                xclip_outputs = xclip_result.get("outputs", {})
+                xclip_label = xclip_outputs.get("label")
+                xclip_confidence = xclip_outputs.get("scores", {}).get(xclip_label)
                 print(f"[event_handler] xclip result: mode={xclip_result.get('mode')} "
-                      f"label={xclip_result.get('outputs', {}).get('label')}")
+                      f"label={xclip_label} confidence={xclip_confidence}")
 
             yamnet_result, waveform_bytes = send_audio_to_npu(data) if has_audio else (None, None)
             whisper_result = None
@@ -871,6 +932,9 @@ def npu_worker():
                 "xclip": {
                     "mode": xclip_result.get("mode"),
                     "label": xclip_result.get("outputs", {}).get("label"),
+                    "confidence": xclip_result.get("outputs", {}).get("scores", {}).get(
+                        xclip_result.get("outputs", {}).get("label")
+                    ),
                 } if xclip_result else None,
                 "yamnet": {
                     "mode": yamnet_result.get("mode"),
@@ -985,7 +1049,7 @@ def main():
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    print(f"[event_handler] listening on :{SERVICE_PORT} (POST /frames, POST /clips, GET /health, GET /activity/stream)")
+    print(f"[event_handler] listening on :{SERVICE_PORT} (POST /frames, POST /clips, GET /health, GET /activity/stream, GET /predictions/stream)")
     print(f"[event_handler] republishing frames -> '{CAMERA_TOPIC}', clips -> '{CLIPS_TOPIC}'")
     try:
         server.serve_forever()
