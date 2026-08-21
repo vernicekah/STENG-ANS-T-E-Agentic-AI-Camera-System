@@ -51,6 +51,15 @@ CAMERA_ID = os.environ.get("CAMERA_ID", "Camera02")
 UPLOAD_TO_DASHBOARD = os.environ.get("UPLOAD_TO_DASHBOARD", "true").lower() in {"1", "true", "yes", "on"}
 DASHBOARD_API_BASE_URL = os.environ.get("DASHBOARD_API_BASE_URL", "http://dashboard.local/api").rstrip("/")
 CAMERA_API_KEY = os.environ.get("CAMERA_API_KEY", "")
+UPLOAD_TIMEOUT_SEC = float(os.environ.get("UPLOAD_TIMEOUT_SEC", "30"))
+SNAPSHOT_UPLOAD_TIMEOUT_SEC = float(
+    os.environ.get("SNAPSHOT_UPLOAD_TIMEOUT_SEC", "150")
+)
+UPLOAD_RETRIES = max(1, int(os.environ.get("UPLOAD_RETRIES", "3")))
+CAMERA_LOCATION = os.environ.get("CAMERA_LOCATION", "Unknown Location")
+BUILDING_NAME = os.environ.get("BUILDING_NAME", "Unknown Building")
+REGION = os.environ.get("REGION", "Unknown Region")
+MEDIA_UPLOAD_QUEUE_MAXSIZE = max(1, int(os.environ.get("MEDIA_UPLOAD_QUEUE_MAXSIZE", "32")))
 WARMUP_FRAMES = 5
 
 # Low-latency RTSP publishing to MediaMTX on the dashboard host.
@@ -92,6 +101,10 @@ _latest_frame_jpg = None
 # network falls behind, stale frames are dropped instead of blocking capture,
 # clip recording, or NPU/event processing.
 _rtsp_frame_queue: queue.Queue = queue.Queue(maxsize=2)
+
+# Media transfer is intentionally separate from the capture/inference path.
+# Two workers keep clip capture moving even when Voyage embedding takes time.
+_media_upload_queue: queue.Queue = queue.Queue(maxsize=MEDIA_UPLOAD_QUEUE_MAXSIZE)
 
 # raw (unannotated) frame, kept for mark_non_suspicious() -- an "claimed"
 # verdict arrives on the OverlayHandler's own request thread, not the
@@ -615,69 +628,233 @@ def receive_unattended_verdict(key, verdict):
         raise ValueError(f"unknown verdict {verdict!r}")
 
 
-def send_clip_to_event_handler(clip_path, has_audio, timeout=CLIP_SUBMIT_TIMEOUT_SEC):
-    """POST a saved MP4 clip to the local event_handler service. `has_audio`
-    (decided once in save_clips, when the clip was written) rides along as
-    the "audio" flag so event_handler knows whether to call YAMNet on this
-    clip without re-probing the file itself.
+def send_clip_to_event_handler(
+    clip_path,
+    has_audio,
+    *,
+    event_id,
+    recorded_at,
+    timeout=CLIP_SUBMIT_TIMEOUT_SEC,
+):
+    """POST a saved MP4 clip plus correlation metadata to the local AI
+    pipeline. `has_audio` (decided once in save_clips, when the clip was
+    written) rides along as the "audio" flag so event_handler knows whether
+    to call YAMNet on this clip without re-probing the file itself.
     """
     with open(clip_path, "rb") as f:
         clip_b64 = base64.b64encode(f.read()).decode("ascii")
     return _post_json(
         EVENT_HANDLER_CLIPS_URL,
-        {"clip_b64": clip_b64, "camera_id": CAMERA_ID, "audio": has_audio},
+        {
+            "clip_b64": clip_b64,
+            "camera_id": CAMERA_ID,
+            "audio": has_audio,
+            "event_id": event_id,
+            "recorded_at": recorded_at,
+            "location": CAMERA_LOCATION,
+            "building_name": BUILDING_NAME,
+            "region": REGION,
+        },
         timeout=timeout,
     )
 
 
-def upload_clip_to_dashboard(clip_path, event_id, recorded_at, timeout=30):
-    """Upload an MP4 clip directly to the dashboard's GridFS ingest endpoint."""
-    if not UPLOAD_TO_DASHBOARD:
-        return {"status": "disabled"}
+def _multipart_body(fields, *, file_field, filename, content_type, file_bytes):
+    """Build one small multipart/form-data request without extra dependencies."""
+    boundary = f"----AgenticCameraBoundary{uuid.uuid4().hex}"
+    body = bytearray()
+    for name, value in fields.items():
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+        )
+        body.extend(str(value).encode())
+        body.extend(b"\r\n")
+
+    body.extend(f"--{boundary}\r\n".encode())
+    body.extend(
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'.encode()
+    )
+    body.extend(f"Content-Type: {content_type}\r\n\r\n".encode())
+    body.extend(file_bytes)
+    body.extend(b"\r\n")
+    body.extend(f"--{boundary}--\r\n".encode())
+    return boundary, bytes(body)
+
+def _post_dashboard_multipart(
+    endpoint,
+    *,
+    fields,
+    file_field,
+    filename,
+    content_type,
+    file_bytes,
+    timeout=None,
+):
+    """POST media to dashboard.local with bounded retry/backoff.
+
+    The same event_id is reused on every retry; dashboard ingest is idempotent,
+    so a response lost after a successful write does not create duplicates.
+    """
     if not CAMERA_API_KEY or CAMERA_API_KEY.startswith("REPLACE_WITH"):
         raise RuntimeError(
             "CAMERA_API_KEY is not configured. It must match "
             "CAMERA_INGEST_API_KEY on the dashboard computer."
         )
 
-    boundary = f"----AgenticCameraBoundary{uuid.uuid4().hex}"
-    filename = os.path.basename(clip_path)
+    boundary, body = _multipart_body(
+        fields,
+        file_field=file_field,
+        filename=filename,
+        content_type=content_type,
+        file_bytes=file_bytes,
+    )
+    url = f"{DASHBOARD_API_BASE_URL}/{endpoint.lstrip('/')}"
+    last_exc = None
+    for attempt in range(1, UPLOAD_RETRIES + 1):
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "X-Camera-Key": CAMERA_API_KEY,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout or UPLOAD_TIMEOUT_SEC) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            last_exc = exc
+            if attempt < UPLOAD_RETRIES:
+                delay = min(2 ** (attempt - 1), 5)
+                print(
+                    f"[camera] dashboard {endpoint} attempt "
+                    f"{attempt}/{UPLOAD_RETRIES} failed: {exc}; retrying in {delay}s"
+                )
+                time.sleep(delay)
+    raise last_exc
+
+
+def upload_clip_to_dashboard(clip_path, event_id, recorded_at):
+    """Upload an MP4 directly to dashboard.local for dashboard-PC disk storage."""
+    if not UPLOAD_TO_DASHBOARD:
+        return {"status": "disabled"}
+
     with open(clip_path, "rb") as f:
         clip_bytes = f.read()
 
-    fields = {
-        "camera_id": CAMERA_ID,
+    return _post_dashboard_multipart(
+        "ingest/clips",
+        fields={
+            "camera_id": CAMERA_ID,
+            "event_id": event_id,
+            "recorded_at": recorded_at,
+            "duration_seconds": str(CLIP_DURATION_SEC),
+        },
+        file_field="clip",
+        filename=f"{event_id}.mp4",
+        content_type="video/mp4",
+        file_bytes=clip_bytes,
+    )
+
+
+def upload_snapshot_to_dashboard(snapshot_jpg, event_id, captured_at):
+    """Upload the clip's exact middle frame.
+
+    The dashboard writes this JPEG to its snapshot directory, calls Voyage
+    multimodal embedding there, and stores the resulting vector in MongoDB.
+    """
+    if not UPLOAD_TO_DASHBOARD:
+        return {"status": "disabled"}
+
+    return _post_dashboard_multipart(
+        "ingest/snapshots",
+        fields={
+            "camera_id": CAMERA_ID,
+            "snapshot_id": event_id,
+            "captured_at": captured_at,
+            "location": CAMERA_LOCATION,
+            "building_name": BUILDING_NAME,
+            "region": REGION,
+        },
+        file_field="snapshot",
+        filename=f"{event_id}.jpg",
+        content_type="image/jpeg",
+        file_bytes=snapshot_jpg,
+        timeout=SNAPSHOT_UPLOAD_TIMEOUT_SEC,
+    )
+
+
+def enqueue_event_media_upload(clip_path, middle_frame, event_id, recorded_at):
+    """Queue both media objects without blocking camera capture on Wi-Fi/Voyage."""
+    ok, encoded = cv2.imencode(".jpg", middle_frame)
+    if not ok:
+        raise RuntimeError("Could not JPEG-encode middle-frame snapshot")
+    task = {
+        "clip_path": clip_path,
+        "snapshot_jpg": encoded.tobytes(),
         "event_id": event_id,
         "recorded_at": recorded_at,
-        "duration_seconds": str(CLIP_DURATION_SEC),
     }
-    body = bytearray()
-    for name, value in fields.items():
-        body.extend(f"--{boundary}\r\n".encode())
-        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
-        body.extend(str(value).encode())
-        body.extend(b"\r\n")
+    # Reliability is more important than dropping event media. If the network
+    # is down long enough to fill the queue, capture applies backpressure here.
+    _media_upload_queue.put(task)
 
-    body.extend(f"--{boundary}\r\n".encode())
-    body.extend(
-        f'Content-Disposition: form-data; name="clip"; filename="{filename}"\r\n'.encode()
-    )
-    body.extend(b"Content-Type: video/mp4\r\n\r\n")
-    body.extend(clip_bytes)
-    body.extend(b"\r\n")
-    body.extend(f"--{boundary}--\r\n".encode())
 
-    request = urllib.request.Request(
-        f"{DASHBOARD_API_BASE_URL}/ingest/clips",
-        data=bytes(body),
-        headers={
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "X-Camera-Key": CAMERA_API_KEY,
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+def dashboard_media_upload_worker():
+    while True:
+        task = _media_upload_queue.get()
+        retry_needed = False
+        try:
+            if not task.get("clip_done"):
+                try:
+                    result = upload_clip_to_dashboard(
+                        task["clip_path"],
+                        event_id=task["event_id"],
+                        recorded_at=task["recorded_at"],
+                    )
+                    task["clip_done"] = True
+                    print(
+                        f"[camera] dashboard clip upload: {result.get('status')} "
+                        f"event_id={task['event_id']}"
+                    )
+                except Exception as exc:
+                    retry_needed = True
+                    print(
+                        f"[camera] dashboard clip upload failed "
+                        f"event_id={task['event_id']}: {exc}"
+                    )
+
+            # Clip failure must never prevent snapshot storage/embedding.
+            if not task.get("snapshot_done"):
+                try:
+                    result = upload_snapshot_to_dashboard(
+                        task["snapshot_jpg"],
+                        event_id=task["event_id"],
+                        captured_at=task["recorded_at"],
+                    )
+                    task["snapshot_done"] = True
+                    print(
+                        f"[camera] dashboard snapshot upload: {result.get('status')} "
+                        f"event_id={task['event_id']} "
+                        f"embedding_dim={result.get('embedding_dimension')}"
+                    )
+                except Exception as exc:
+                    retry_needed = True
+                    print(
+                        f"[camera] dashboard snapshot upload failed "
+                        f"event_id={task['event_id']}: {exc}"
+                    )
+
+            if retry_needed:
+                # Keep the same event_id and retry later. Both dashboard
+                # endpoints are idempotent, so partial success is safe.
+                time.sleep(5)
+                _media_upload_queue.put(task)
+        finally:
+            _media_upload_queue.task_done()
+
 
 ## ===== Depreciated ====
 # def send_image_to_npu(image, timeout=5):
@@ -895,17 +1072,39 @@ def capture_loop(cap):
             path, has_audio = save_clips(frames, prefix="clip", fps=actual_fps)
             event_id = f"{CAMERA_ID}-{int(time.time() * 1000)}"
             recorded_at = datetime.now(timezone.utc).isoformat()
+            middle_frame = frames[len(frames) // 2]
 
-            send_clip_to_event_handler(path, has_audio)
+            # Inference/Kafka and media upload are independent transports. A
+            # failure in one must not suppress the other.
             try:
-                upload_result = upload_clip_to_dashboard(
+                submit_result = send_clip_to_event_handler(
                     path,
+                    has_audio,
                     event_id=event_id,
                     recorded_at=recorded_at,
                 )
-                print(f"[camera] dashboard upload: {upload_result.get('status')}")
+                print(
+                    f"[camera] event handler submit: "
+                    f"{submit_result.get('status')} event_id={event_id}"
+                )
+            except Exception as event_exc:
+                print(
+                    f"[camera] event handler submit failed "
+                    f"event_id={event_id}: {event_exc}"
+                )
+
+            try:
+                enqueue_event_media_upload(
+                    path,
+                    middle_frame,
+                    event_id=event_id,
+                    recorded_at=recorded_at,
+                )
             except Exception as upload_exc:
-                print(f"[camera] dashboard upload failed: {upload_exc}")
+                print(
+                    f"[camera] failed to queue dashboard media "
+                    f"event_id={event_id}: {upload_exc}"
+                )
 
             clips_saved += 1
             set_status("running", clips_saved=clips_saved, last_clip=path, last_capture_at=time.time())
@@ -938,6 +1137,12 @@ def capture_loop(cap):
 def main():
     threading.Thread(target=serve_http, daemon=True).start()
     threading.Thread(target=serve_overlay_http, daemon=True).start()
+    for index in range(2):
+        threading.Thread(
+            target=dashboard_media_upload_worker,
+            name=f"dashboard-media-upload-{index + 1}",
+            daemon=True,
+        ).start()
     if RTSP_STREAM_ENABLED:
         threading.Thread(
             target=rtsp_publish_loop,

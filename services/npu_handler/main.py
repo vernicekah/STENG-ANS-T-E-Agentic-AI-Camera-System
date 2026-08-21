@@ -123,7 +123,7 @@ YOLOE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_YOLOE_UPLOAD_BYTES = int(os.environ.get("MAX_YOLOE_UPLOAD_BYTES", 500 * 1024 * 1024))
 # checkpoints can also arrive over Kafka instead of POST /models/yoloe --
 # see yoloe_model_consumer() below.
-KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "192.168.0.109:9092")
+KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "dashboard.local:9092")
 YOLOE_MODEL_TOPIC = os.environ.get("YOLOE_MODEL_TOPIC", "models.yoloe")
 YOLOE_CONF = float(os.environ.get("YOLOE_CONF", _yoloe_cfg.get("conf")))
 # comma-separated; falls back to yoloe.DEFAULT_CLASSES if unset in both env and config
@@ -1716,8 +1716,18 @@ def yoloe_model_consumer():
     YOLOE_MODEL_TOPIC can make npu_handler run their code; keep that topic
     as locked down as you'd keep the HTTP endpoint.
     """
-    from kafka import KafkaConsumer
-    from kafka.errors import KafkaError
+    try:
+        from kafka import KafkaConsumer
+        from kafka.errors import KafkaError
+    except ImportError as exc:
+        # Dynamic YOLOE checkpoint delivery is optional; inference endpoints
+        # must stay available even if the local mera-env has a conflicting
+        # package named "kafka". Model outputs are published by event_handler.
+        print(
+            "[npu_handler] KafkaConsumer unavailable; dynamic YOLOE model "
+            f"updates disabled: {exc}"
+        )
+        return
 
     # This is a daemon thread with nothing supervising it -- if the initial
     # KafkaConsumer(...) connect isn't wrapped, an unreachable broker at

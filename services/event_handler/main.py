@@ -49,6 +49,9 @@ CAMERA_UNATTENDED_VERDICT_URL = os.environ.get(
 # default message size; must be raised together with the broker's own
 # message.max.bytes (see main()).
 MAX_KAFKA_MESSAGE_BYTES = int(os.environ.get("MAX_KAFKA_MESSAGE_BYTES", 20 * 1024 * 1024))
+PUBLISH_RAW_MEDIA_TO_KAFKA = os.environ.get(
+    "PUBLISH_RAW_MEDIA_TO_KAFKA", "true"
+).lower() in {"1", "true", "yes", "on"}
 # npu_worker processes one item at a time (yoloe, then for clips also
 # videomae/xclip/yamnet sequentially -- see npu_worker()) at ~40s/item, while
 # camera posts roughly every 5s -- so ~8 items arrive per drain cycle
@@ -68,8 +71,15 @@ BUFFER_HASH_FRAMES = int(os.environ.get("BUFFER_HASH_FRAMES", 8))
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
 
+# JSON event outputs are buffered while Kafka is temporarily unavailable.
+# This avoids losing a completed inference result just because Wi-Fi/broker
+# connectivity was down at the moment the model finished.
+_kafka_outbox_lock = threading.Lock()
+_kafka_outbox = []
+KAFKA_OUTBOX_MAX_RECORDS = max(1, int(os.environ.get("KAFKA_OUTBOX_MAX_RECORDS", "1000")))
+
 _buffer_lock = threading.Lock()
-_buffer_items = []  # list of {"kind", "data", "dhashes", "score"}, capped at BUFFER_QUEUE_MAXSIZE
+_buffer_items = []  # list of {"kind", "data", "metadata", "dhashes", "score"}
 
 # Latest domain config handed down by ai_agent (now the front of the
 # pipeline -- see /frames, /clips) on every request: which yoloe classes and
@@ -149,7 +159,7 @@ def _similarity(hashes_a, hashes_b):
     return sum(1.0 - bin(a ^ b).count("1") / 64 for a, b in pairs) / len(pairs)
 
 
-def add_to_internal_buffer(data, kind="frame", unattended=False, has_audio=False):
+def add_to_internal_buffer(data, kind="frame", unattended=False, metadata=None, has_audio=False):
     """Add data to the scored internal buffer (max BUFFER_QUEUE_MAXSIZE
     items). Score = unattended flag (0/1, from camera's unattended_keys) +
     novelty (1 - max similarity to whatever else is buffered, via
@@ -161,6 +171,11 @@ def add_to_internal_buffer(data, kind="frame", unattended=False, has_audio=False
 
     `has_audio` (only meaningful for kind="clip") rides along so npu_worker
     knows whether to bother calling YAMNet at all, per camera's report.
+
+    `metadata` carries the correlation fields (camera_id, event_id,
+    recorded_at, location, building_name, region) camera attached to this
+    /frames or /clips request, so npu_worker can stamp them onto
+    events.detected once inference finishes.
     """
     dhashes = _representative_dhashes(data, kind)
 
@@ -170,7 +185,14 @@ def add_to_internal_buffer(data, kind="frame", unattended=False, has_audio=False
         else:
             novelty = 1.0
         score = (1.0 if unattended else 0.0) + novelty
-        candidate = {"kind": kind, "data": data, "dhashes": dhashes, "score": score, "has_audio": has_audio}
+        candidate = {
+            "kind": kind,
+            "data": data,
+            "metadata": dict(metadata or {}),
+            "dhashes": dhashes,
+            "score": score,
+            "has_audio": has_audio,
+        }
 
         if len(_buffer_items) < BUFFER_QUEUE_MAXSIZE:
             _buffer_items.append(candidate)
@@ -194,32 +216,91 @@ def add_to_internal_buffer(data, kind="frame", unattended=False, has_audio=False
 
 
 def pop_best_buffered():
-    """Remove and return the highest-scoring (kind, data, has_audio) item,
-    or None if the buffer is empty. See add_to_internal_buffer() for scoring.
+    """Remove and return the highest-scoring (kind, data, metadata, has_audio)
+    item, or None if the buffer is empty. See add_to_internal_buffer() for
+    scoring.
     """
     with _buffer_lock:
         if not _buffer_items:
             return None
         best_idx = max(range(len(_buffer_items)), key=lambda i: _buffer_items[i]["score"])
         item = _buffer_items.pop(best_idx)
-    return item["kind"], item["data"], item["has_audio"]
+    return item["kind"], item["data"], item.get("metadata", {}), item["has_audio"]
+
+
+def _queue_kafka_record(topic, value, key=None):
+    record = {"topic": topic, "value": value, "key": key}
+    with _kafka_outbox_lock:
+        if len(_kafka_outbox) >= KAFKA_OUTBOX_MAX_RECORDS:
+            dropped = _kafka_outbox.pop(0)
+            print(
+                f"[event_handler] Kafka outbox full; dropped oldest "
+                f"topic={dropped['topic']!r}"
+            )
+        _kafka_outbox.append(record)
+        size = len(_kafka_outbox)
+    print(
+        f"[event_handler] queued Kafka record topic={topic!r} "
+        f"while broker is unavailable (outbox={size})"
+    )
+
+
+def _send_kafka_record(producer, record, *, requeue_on_error=True):
+    try:
+        future = producer.send(
+            record["topic"],
+            value=record["value"],
+            key=record.get("key"),
+        )
+        if requeue_on_error:
+            def _on_error(exc, failed_record=record):
+                print(
+                    f"[event_handler] failed to publish to "
+                    f"{failed_record['topic']!r}: {exc}; re-queued"
+                )
+                _queue_kafka_record(
+                    failed_record["topic"],
+                    failed_record["value"],
+                    failed_record.get("key"),
+                )
+            future.add_errback(_on_error)
+        return True
+    except Exception as exc:
+        print(
+            f"[event_handler] failed to publish to {record['topic']!r}: {exc}"
+        )
+        if requeue_on_error:
+            _queue_kafka_record(
+                record["topic"],
+                record["value"],
+                record.get("key"),
+            )
+        return False
 
 
 def publish_to_kafka(producer, topic, value, key=None):
-    """Fire-and-forget send with an errback for logging -- never blocks the
-    caller (do_POST/npu_worker) waiting on the broker, and a down/unreachable
-    broker degrades to "logged and dropped" rather than taking the caller
-    down with it.
-    """
+    """Publish a Kafka record, buffering it if the broker is unavailable."""
     if producer is None:
+        _queue_kafka_record(topic, value, key)
         return
-    try:
-        future = producer.send(topic, value=value, key=key)
-        future.add_errback(
-            lambda exc: print(f"[event_handler] failed to publish to '{topic}': {exc}")
-        )
-    except Exception as exc:
-        print(f"[event_handler] failed to publish to '{topic}': {exc}")
+    _send_kafka_record(
+        producer,
+        {"topic": topic, "value": value, "key": key},
+        requeue_on_error=True,
+    )
+
+
+def flush_kafka_outbox(producer):
+    with _kafka_outbox_lock:
+        pending = list(_kafka_outbox)
+        _kafka_outbox.clear()
+
+    if not pending:
+        return
+
+    print(f"[event_handler] flushing {len(pending)} queued Kafka record(s)")
+    for record in pending:
+        _send_kafka_record(producer, record, requeue_on_error=True)
 
 
 _activity_subscribers_lock = threading.Lock()
@@ -362,6 +443,14 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             data = base64.b64decode(payload[field])
             camera_id = payload.get("camera_id")
+            metadata = {
+                "camera_id": camera_id,
+                "event_id": payload.get("event_id"),
+                "recorded_at": payload.get("recorded_at"),
+                "location": payload.get("location"),
+                "building_name": payload.get("building_name"),
+                "region": payload.get("region"),
+            }
             # present only on /frames, when camera is reporting a
             # newly-confirmed unattended object -- surfaced here so whatever
             # reviews /activity/stream has the key to reference when it
@@ -378,19 +467,26 @@ class Handler(BaseHTTPRequestHandler):
             if domain_config:
                 set_domain_config(domain_config)
 
-            add_to_internal_buffer(data, kind=kind, unattended=bool(unattended_keys), has_audio=has_audio) # kind = "clip" or "frame" depend on the route received from camera
+            add_to_internal_buffer(
+                data, kind=kind, unattended=bool(unattended_keys),
+                metadata=metadata, has_audio=has_audio,
+            )  # kind = "clip" or "frame" depend on the route received from camera
             publish_activity(
                 "in", source="camera", kind=kind, bytes=len(data),
                 **({"unattended_keys": unattended_keys} if unattended_keys else {}),
             )
-            # raw frame/clip bytes go straight onto Kafka too, decoupled from
-            # the npu inference path below -- camera_id (when the camera
-            # sends one, currently only /clips does) keys the message so a
-            # consumer partitioned by camera sees one camera's clips in order
-            publish_to_kafka(
-                self.producer, topic, data,
-                key=camera_id.encode("utf-8") if camera_id else None,
-            )
+            # Preserve the original Kafka wire contract:
+            #   camera.frames -> raw JPEG bytes, no JSON envelope, no key
+            #   camera.clips  -> raw MP4 bytes, key=camera_id when present
+            # HTTP upload to the dashboard still runs independently for local
+            # media storage / snapshot Voyage embedding.
+            if PUBLISH_RAW_MEDIA_TO_KAFKA:
+                media_key = (
+                    camera_id.encode("utf-8")
+                    if kind == "clip" and camera_id
+                    else None
+                )
+                publish_to_kafka(self.producer, topic, data, key=media_key)
             set_status("running", **{f"last_{kind}_at": time.time()})
             response = {"status": "success"}
             status_code = 200
@@ -614,6 +710,27 @@ def send_unattended_verdict_to_camera(key, verdict, timeout=5):
         print(f"[event_handler] Failed to send unattended verdict to camera: {exc}")
 
 
+SEVERE_ALERT_COOLDOWN_SEC = float(os.environ.get("SEVERE_ALERT_COOLDOWN_SEC", "30"))
+_severe_alert_lock = threading.Lock()
+_severe_alert_last_ts = 0.0
+
+
+def _severe_alert_allowed(now=None):
+    """Shared throttle for page-worthy alerts published to alerts.severity.
+
+    Warning-level alerts are not throttled here.  Alert-level VideoMAE/X-CLIP
+    severity messages and high-priority YAMNet messages use the same cooldown,
+    matching the original alerts.severity contract.
+    """
+    global _severe_alert_last_ts
+    now = float(now if now is not None else time.time())
+    with _severe_alert_lock:
+        if now - _severe_alert_last_ts < SEVERE_ALERT_COOLDOWN_SEC:
+            return False
+        _severe_alert_last_ts = now
+        return True
+
+
 def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=False):
     """Run severity.check_severity() over this clip's videomae+xclip results
     and publish anything at warning/alert level to ALERTS_TOPIC immediately
@@ -635,6 +752,13 @@ def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=F
         print(f"[event_handler] severity alert suppressed (already alerted this clip via yamnet): videomae={verdict['videomae_label']} xclip={verdict['xclip_label']}")
         return
 
+    if verdict["level"] == "alert" and not _severe_alert_allowed():
+        print(
+            f"[event_handler] severity alert suppressed by cooldown: "
+            f"videomae={verdict['videomae_label']} xclip={verdict['xclip_label']}"
+        )
+        return
+
     print(
         f"[event_handler] severity {verdict['level']}: "
         f"videomae={verdict['videomae_label']} xclip={verdict['xclip_label']}"
@@ -654,7 +778,7 @@ def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=F
     publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
 
 
-def raise_yamnet_alert(kind, yamnet_result, whisper_result):
+def raise_yamnet_alert(kind, yamnet_result, whisper_result=None):
     """Publish to ALERTS_TOPIC when this clip's yamnet_clip result flagged a
     P1 (highest-priority) sound class -- e.g. a gunshot or scream -- same
     immediate-publish reasoning as raise_severity_alerts/raise_ppe_warning:
@@ -667,33 +791,47 @@ def raise_yamnet_alert(kind, yamnet_result, whisper_result):
     the P1 sound alert with whatever speech was captured around it, in one
     message.
 
+    Throttled by the same _severe_alert_allowed() cooldown as
+    raise_severity_alerts, so a burst of high-priority sound detections
+    doesn't flood ALERTS_TOPIC.
+
     Returns True if an alert-level entry was actually published, so the
     caller can pass that along to raise_severity_alerts (as
     `already_alerted`) to suppress a second alert-level publish for the
     same clip; False if nothing was published.
     """
-    if not yamnet_result or not yamnet_result.get("high_priority_detected"):
+    if not isinstance(yamnet_result, dict) or not yamnet_result.get("high_priority_detected"):
         return False
 
     detections = yamnet_result.get("detections") or []
+    if not detections:
+        return False
+    if not _severe_alert_allowed():
+        print("[event_handler] yamnet alert suppressed by cooldown")
+        return False
+
     print(f"[event_handler] severity alert: yamnet high-priority detections={[d.get('class_name') for d in detections]}")
-    publish_activity(
-        "out", target="alerts", kind=kind, level="alert", source="yamnet",
-        detections=detections,
-    )
     alert_payload = {
         "ts": time.time(),
         "kind": kind,
         "level": "alert",
         "source": "yamnet",
-        "detections": detections,
-        "whisper": {
-            "status": whisper_result.get("status"),
-            "transcript": whisper_result.get("transcript"),
-            "classification": whisper_result.get("classification"),
-        } if whisper_result else None,
+        "detections": _without_binary_media(detections),
+        "whisper": _without_binary_media(whisper_result) if whisper_result else None,
     }
-    publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
+    publish_activity(
+        "out",
+        target="alerts",
+        kind=kind,
+        level="alert",
+        source="yamnet",
+        detection_count=len(detections),
+    )
+    publish_to_kafka(
+        Handler.producer,
+        ALERTS_TOPIC,
+        json.dumps(alert_payload).encode("utf-8"),
+    )
     return True
 
 
@@ -837,13 +975,98 @@ def determine_event_type(kind, videomae_result, xclip_result, yamnet_result):
     return None
 
 
+def _without_binary_media(value):
+    """Return JSON-safe model output while excluding encoded image/audio bytes."""
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            if key in {"overlay_b64", "image_b64", "frame_b64", "frames_b64", "audio_b64"}:
+                continue
+            cleaned[key] = _without_binary_media(item)
+        return cleaned
+    if isinstance(value, list):
+        return [_without_binary_media(item) for item in value]
+    if isinstance(value, tuple):
+        return [_without_binary_media(item) for item in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _primary_visual_payload(result):
+    if not isinstance(result, dict):
+        return None
+
+    mode = str(result.get("mode") or "")
+    if mode.startswith("yoloe"):
+        model = "YOLOE"
+    elif "dino" in mode.lower() or "fusion" in mode.lower():
+        model = "DINO-YOLO"
+    else:
+        model = mode or "Primary visual model"
+
+    detections = []
+    direct = result.get("outputs") if isinstance(result.get("outputs"), dict) else {}
+    if isinstance(direct.get("detections"), list):
+        detections.extend(direct["detections"])
+
+    frames = result.get("frames")
+    if isinstance(frames, list):
+        for frame_result in frames:
+            if not isinstance(frame_result, dict):
+                continue
+            outputs = frame_result.get("outputs")
+            if isinstance(outputs, dict) and isinstance(outputs.get("detections"), list):
+                detections.extend(outputs["detections"])
+
+    return {
+        "model": model,
+        "available": True,
+        "mode": mode,
+        "latency_ms": result.get("latency_ms"),
+        "detections": _without_binary_media(detections),
+    }
+
+
+def _event_confidence(primary_visual, videomae_result, xclip_result, yamnet_result):
+    scores = [0.0]
+    if isinstance(primary_visual, dict):
+        for detection in primary_visual.get("detections") or []:
+            if isinstance(detection, dict):
+                try:
+                    scores.append(float(detection.get("confidence") or 0.0))
+                except (TypeError, ValueError):
+                    pass
+    if isinstance(videomae_result, dict):
+        for pred in (videomae_result.get("outputs") or {}).get("predictions") or []:
+            if isinstance(pred, dict):
+                try:
+                    scores.append(float(pred.get("score") or 0.0))
+                except (TypeError, ValueError):
+                    pass
+    if isinstance(xclip_result, dict):
+        for score in ((xclip_result.get("outputs") or {}).get("scores") or {}).values():
+            try:
+                scores.append(float(score or 0.0))
+            except (TypeError, ValueError):
+                pass
+    if isinstance(yamnet_result, dict):
+        for detection in yamnet_result.get("detections") or []:
+            if isinstance(detection, dict):
+                try:
+                    scores.append(float(detection.get("confidence", detection.get("score", 0.0)) or 0.0))
+                except (TypeError, ValueError):
+                    pass
+    return max(0.0, min(1.0, max(scores)))
+
+
 def npu_worker():
     while not _shutdown_event.is_set():
         item = pop_best_buffered()
         if item is None:
             _shutdown_event.wait(0.1)
             continue
-        kind, data, has_audio = item
+        kind, data, metadata, has_audio = item
 
         internvl_result = call_internvl(data, kind=kind)
         if internvl_result is not None:
@@ -865,6 +1088,7 @@ def npu_worker():
                     publish_activity("out", target="camera", kind=kind, frames=len(overlay_frames))
 
         videomae_result = xclip_result = yamnet_result = None
+        fusion_verdict = None
         if kind == "clip":
             videomae_result = send_to_npu(data, kind=kind, url=NPU_VIDEOMAE_URL, engine="videomae", motion_centered=True)
             if videomae_result is not None:
@@ -909,13 +1133,53 @@ def npu_worker():
         if event_type is not None:
             publish_activity("out", target="events", kind=kind, event_type=event_type)
             print(f"[event_handler] event_type={event_type}")
-            # last frame of the clip, so a consumer (ai_agent) can act on the
-            # event without needing to separately fetch/correlate the clip
-            # from camera.clips -- everything it needs is in one message
+
+            camera_id = str(metadata.get("camera_id") or "unknown")
+            event_id = str(metadata.get("event_id") or "").strip()
+            if not event_id:
+                event_id = f"{camera_id}-{int(time.time() * 1000)}"
+            recorded_at = metadata.get("recorded_at")
+
+            primary_visual = _primary_visual_payload(result)
+            xclip_outputs = (
+                xclip_result.get("outputs", {})
+                if isinstance(xclip_result, dict)
+                else {}
+            )
+            internvl_outputs = (
+                internvl_result.get("outputs", {})
+                if isinstance(internvl_result, dict)
+                else {}
+            )
+            videomae_outputs = (
+                videomae_result.get("outputs", {})
+                if isinstance(videomae_result, dict)
+                else {}
+            )
+
+            # Kafka carries the complete JSON model evidence, not MP4/JPEG
+            # bytes. The raw structures are preserved under model_outputs
+            # with only base64 media fields removed.
+            model_outputs = {
+                "internvl": _without_binary_media(internvl_result),
+                "primary_visual": _without_binary_media(result),
+                "videomae": _without_binary_media(videomae_result),
+                "xclip": _without_binary_media(xclip_result),
+                "yamnet": _without_binary_media(yamnet_result),
+                "whisper": _without_binary_media(whisper_result),
+                "action_fusion": _without_binary_media(fusion_verdict),
+            }
+
+            # events.detected keeps the original model-message shape.
+            # Correlation fields (event_id/camera_id/recorded_at/location) are
+            # additive extensions used by the dashboard to join the Kafka
+            # model result with the independently uploaded MP4/JPEG.
             try:
-                frame_b64 = extract_clip_frames_b64(data)[-1]
-            except Exception:
+                frame_b64 = extract_clip_frames_b64(data)[-1] if kind == "clip" else base64.b64encode(data).decode("ascii")
+            except Exception as exc:
+                print(f"[event_handler] failed to extract events.detected frame_b64: {exc}")
                 frame_b64 = None
+
             event_payload = {
                 "ts": time.time(),
                 "kind": kind,
@@ -923,33 +1187,62 @@ def npu_worker():
                 "frame_b64": frame_b64,
                 "internvl": {
                     "mode": internvl_result.get("mode"),
-                    "text": internvl_result.get("outputs", {}).get("text"),
+                    "text": internvl_outputs.get("text"),
                 } if internvl_result else None,
                 "videomae": {
                     "mode": videomae_result.get("mode"),
-                    "predictions": videomae_result.get("outputs", {}).get("predictions"),
+                    "predictions": videomae_outputs.get("predictions") or [],
                 } if videomae_result else None,
                 "xclip": {
                     "mode": xclip_result.get("mode"),
-                    "label": xclip_result.get("outputs", {}).get("label"),
-                    "confidence": xclip_result.get("outputs", {}).get("scores", {}).get(
-                        xclip_result.get("outputs", {}).get("label")
-                    ),
+                    "label": xclip_outputs.get("label"),
+                    "confidence": xclip_outputs.get("scores", {}).get(xclip_outputs.get("label")),
                 } if xclip_result else None,
                 "yamnet": {
-                    "mode": yamnet_result.get("mode"),
-                    "speech_detected": yamnet_result.get("speech_detected"),
-                    "call_whisper": yamnet_result.get("call_whisper"),
-                    "high_priority_detected": yamnet_result.get("high_priority_detected"),
-                    "detections": yamnet_result.get("detections"),
+                    "mode": "yamnet_clip",
+                    "speech_detected": bool(yamnet_result.get("speech_detected")),
+                    "call_whisper": bool(yamnet_result.get("call_whisper")),
+                    "high_priority_detected": bool(yamnet_result.get("high_priority_detected")),
+                    "detections": _without_binary_media(yamnet_result.get("detections") or []),
                 } if yamnet_result else None,
                 "whisper": {
                     "status": whisper_result.get("status"),
                     "transcript": whisper_result.get("transcript"),
                     "classification": whisper_result.get("classification"),
                 } if whisper_result else None,
+
+                # Dashboard correlation extensions.  They do not change the
+                # original model fields above and are required because media
+                # is stored over HTTP rather than embedded in Mongo/Kafka.
+                "event_id": event_id,
+                "camera_id": camera_id,
+                "recorded_at": recorded_at,
+                "time_of_event": recorded_at,
+                "location": metadata.get("location") or "Unknown Location",
+                "building_name": metadata.get("building_name") or "Unknown Building",
+                "region": metadata.get("region") or "Unknown Region",
+                "confidence": _event_confidence(
+                    primary_visual,
+                    videomae_result,
+                    xclip_result,
+                    yamnet_result,
+                ),
+
+                # Extra specialist evidence used by the current dashboard.
+                # This preserves YOLOE/action-fusion while the required
+                # events.detected fields above remain in the requested shape.
+                "primary_visual": primary_visual,
+                "model_outputs": model_outputs,
             }
-            publish_to_kafka(Handler.producer, EVENTS_TOPIC, json.dumps(event_payload).encode("utf-8"))
+            publish_to_kafka(
+                Handler.producer,
+                EVENTS_TOPIC,
+                json.dumps(event_payload).encode("utf-8"),
+            )
+            print(
+                f"[event_handler] Kafka event ready topic={EVENTS_TOPIC!r} "
+                f"event_id={event_id} camera_id={camera_id}"
+            )
 
 
 def kafka_connect_worker():
@@ -975,13 +1268,25 @@ def kafka_connect_worker():
                 bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
                 max_request_size=MAX_KAFKA_MESSAGE_BYTES,
                 buffer_memory=max(MAX_KAFKA_MESSAGE_BYTES * 4, 33554432),
+                retries=5,
+                acks="all",
             )
-            print("[event_handler] connected to Kafka")
+            print(f"[event_handler] connected to Kafka at {KAFKA_BOOTSTRAP_SERVERS}")
+            flush_kafka_outbox(Handler.producer)
             return
         except Exception as exc:
             print(f"[event_handler] Kafka broker unreachable ({exc}), retrying in {backoff}s")
             _shutdown_event.wait(backoff)
             backoff = min(backoff * 2, 60)
+
+
+def kafka_outbox_flush_worker():
+    """Retry queued event JSON periodically after Wi-Fi/Kafka recovers."""
+    while not _shutdown_event.is_set():
+        _shutdown_event.wait(5)
+        producer = Handler.producer
+        if producer is not None:
+            flush_kafka_outbox(producer)
 
 
 def operator_decisions_worker():
@@ -1033,6 +1338,7 @@ def main():
     set_status("running")
 
     threading.Thread(target=kafka_connect_worker, daemon=True).start()
+    threading.Thread(target=kafka_outbox_flush_worker, daemon=True).start()
 
     worker = threading.Thread(target=npu_worker, daemon=True)
     worker.start()
@@ -1050,7 +1356,12 @@ def main():
     signal.signal(signal.SIGINT, handle_signal)
 
     print(f"[event_handler] listening on :{SERVICE_PORT} (POST /frames, POST /clips, GET /health, GET /activity/stream, GET /predictions/stream)")
-    print(f"[event_handler] republishing frames -> '{CAMERA_TOPIC}', clips -> '{CLIPS_TOPIC}'")
+    print(
+        f"[event_handler] Kafka topics: raw JPEG -> '{CAMERA_TOPIC}', "
+        f"raw MP4 -> '{CLIPS_TOPIC}', event JSON -> '{EVENTS_TOPIC}', "
+        f"severity JSON -> '{ALERTS_TOPIC}'; dashboard HTTP ingest remains "
+        "the authoritative local media-storage path"
+    )
     try:
         server.serve_forever()
     finally:
