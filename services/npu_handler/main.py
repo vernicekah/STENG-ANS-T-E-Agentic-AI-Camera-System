@@ -25,6 +25,7 @@ import tensorflow as tf
 from live_audio import AudioHub, AudioSettings
 from yamnet_utils import (
     Detection,
+    aggregate_class_score,
     find_detections,
     load_audio_lookup,
     load_class_names,
@@ -712,13 +713,19 @@ class YamnetEngine(LiveAudioBackend):
         self._audio_queue: queue.Queue[np.ndarray] | None = None
 
         self.window_samples = 0
-        self.hops_per_window = 0
-        self.decision_window_count = 5
-        self.decision_stride = 5
+        self.hop_samples = 0
+        self.block_samples = 0
+        self.windows_per_block = 0
         self.top_k = 10
 
         self.priority_thresholds: dict[str, float] = {}
         self.aggregation_methods: dict[str, str] = {}
+
+        # Decoupled from priority_thresholds/aggregation_methods: Whisper
+        # should fire on any window with clear speech, not on the P2
+        # block-mean used for general event severity.
+        self.speech_trigger_threshold = 0.3
+        self.speech_class_indices: list[int] = []
 
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -766,18 +773,8 @@ class YamnetEngine(LiveAudioBackend):
             live_config.get("hop_seconds", 0.48)
         )
 
-        self.decision_window_count = int(
-            live_config.get(
-                "decision_window_count",
-                5,
-            )
-        )
-
-        self.decision_stride = int(
-            live_config.get(
-                "decision_stride",
-                self.decision_window_count,
-            )
+        block_seconds = float(
+            live_config.get("block_seconds", 5.0)
         )
 
         self.top_k = int(live_config.get("top_k", 10))
@@ -814,25 +811,16 @@ class YamnetEngine(LiveAudioBackend):
             ).items()
         }
 
+        speech_trigger_config = live_config.get(
+            "speech_trigger", {}
+        )
+        self.speech_trigger_threshold = float(
+            speech_trigger_config.get("threshold", 0.3)
+        )
+
         if sample_rate != 16000:
             raise ValueError(
                 "YAMNet expects a 16,000 Hz waveform."
-            )
-
-        if self.decision_window_count <= 0:
-            raise ValueError(
-                "decision_window_count must be greater than zero."
-            )
-
-        if self.decision_stride <= 0:
-            raise ValueError(
-                "decision_stride must be greater than zero."
-            )
-
-        if self.decision_stride > self.decision_window_count:
-            raise ValueError(
-                "decision_stride cannot be greater than "
-                "decision_window_count."
             )
 
         window_samples = round(
@@ -843,16 +831,30 @@ class YamnetEngine(LiveAudioBackend):
             sample_rate * hop_seconds
         )
 
-        if window_samples % hop_samples != 0:
+        block_samples = round(
+            sample_rate * block_seconds
+        )
+
+        if block_samples < window_samples:
             raise ValueError(
-                "window_seconds must be an exact multiple "
-                "of hop_seconds."
+                "block_seconds must be at least window_seconds."
             )
 
+        # How many rolling windows fit inside one block; any samples left
+        # over at the end of the block (block doesn't divide evenly into
+        # window + N*hop) are discarded so the *next* block still starts
+        # exactly block_seconds after this one -- keeping YAMNet decisions
+        # aligned to the same block boundaries as the camera's non-
+        # overlapping video clips (see CLIP_DURATION_SEC in
+        # services/camera/main.py) instead of drifting with hop_seconds.
+        windows_per_block = (
+            (block_samples - window_samples) // hop_samples
+        ) + 1
+
         self.window_samples = window_samples
-        self.hops_per_window = (
-            window_samples // hop_samples
-        )
+        self.hop_samples = hop_samples
+        self.block_samples = block_samples
+        self.windows_per_block = windows_per_block
 
         validate_aggregation_methods(
             self.aggregation_methods
@@ -877,6 +879,13 @@ class YamnetEngine(LiveAudioBackend):
             self.class_names,
             self.class_lookup,
         )
+
+        self.speech_class_indices = [
+            index
+            for index, class_name in enumerate(self.class_names)
+            if self.class_lookup.get(class_name) is not None
+            and self.class_lookup[class_name].category == "human_speech"
+        ]
 
         print(
             f"[npu_handler] loading YAMNet from "
@@ -954,126 +963,150 @@ class YamnetEngine(LiveAudioBackend):
         if self.audio_settings is None or self._audio_queue is None:
             return
 
-        audio_hops: deque[np.ndarray] = deque(
-            maxlen=self.hops_per_window
-        )
+        # Continuous raw-sample buffer, independent of the mic's fixed
+        # hop_seconds delivery granularity. buffer_start_sample is the
+        # absolute sample index (since stream start) of sample_buffer[0].
+        sample_buffer = np.zeros(0, dtype=np.float32)
+        buffer_start_sample = 0
 
-        decision_scores: deque[np.ndarray] = deque(
-            maxlen=self.decision_window_count
+        # Absolute sample index where the current block begins. Advancing
+        # this by exactly self.block_samples per decision (instead of by
+        # however many hops the windows happened to consume) keeps decision
+        # boundaries on a fixed block_seconds grid, matching the camera's
+        # non-overlapping video clips.
+        block_start_sample = 0
+
+        block_span_samples = (
+            self.window_samples
+            + (self.windows_per_block - 1) * self.hop_samples
         )
 
         total_window_count = 0
-        windows_since_decision = 0
         decision_number = 0
 
         try:
             while not self._stop_event.is_set():
-                    try:
-                        newest_hop = self._audio_queue.get(timeout=1.0)
-                    except queue.Empty:
-                        continue
+                try:
+                    newest_hop = self._audio_queue.get(timeout=1.0)
+                except queue.Empty:
+                    continue
 
-                    audio_hops.append(newest_hop)
+                sample_buffer = np.concatenate(
+                    (sample_buffer, newest_hop)
+                ).astype(np.float32)
 
-                    if len(audio_hops) < self.hops_per_window:
-                        continue
+                block_end_sample = (
+                    block_start_sample + block_span_samples
+                )
 
-                    waveform = np.concatenate(
-                        tuple(audio_hops)
-                    ).astype(np.float32)
+                samples_received = (
+                    buffer_start_sample + len(sample_buffer)
+                )
+
+                if samples_received < block_end_sample:
+                    continue
+
+                block_offset = (
+                    block_start_sample - buffer_start_sample
+                )
+
+                window_scores_list = []
+                inference_ms_total = 0.0
+
+                for window_index in range(self.windows_per_block):
+                    window_start = (
+                        block_offset
+                        + window_index * self.hop_samples
+                    )
+                    window_end = window_start + self.window_samples
+
+                    waveform = sample_buffer[window_start:window_end]
 
                     inference_start = time.perf_counter()
 
                     scores, _, _ = self.model(waveform)
 
-                    inference_ms = (
+                    inference_ms_total += (
                         time.perf_counter()
                         - inference_start
                     ) * 1000
 
-                    window_scores = tf.reduce_mean(
-                        scores,
-                        axis=0,
-                    ).numpy()
-
-                    decision_scores.append(window_scores)
+                    window_scores_list.append(
+                        tf.reduce_mean(scores, axis=0).numpy()
+                    )
 
                     total_window_count += 1
-                    windows_since_decision += 1
 
-                    enough_scores = (
-                        len(decision_scores)
-                        == self.decision_window_count
-                    )
+                stacked_scores = np.stack(
+                    window_scores_list,
+                    axis=0,
+                )
 
-                    stride_reached = (
-                        windows_since_decision
-                        >= self.decision_stride
-                    )
+                detections = find_detections(
+                    decision_scores=stacked_scores,
+                    class_names=self.class_names,
+                    class_lookup=self.class_lookup,
+                    priority_thresholds=(
+                        self.priority_thresholds
+                    ),
+                    aggregation_methods=(
+                        self.aggregation_methods
+                    ),
+                    top_k=self.top_k,
+                )
 
-                    if not (
-                        enough_scores
-                        and stride_reached
-                    ):
-                        continue
-
-                    stacked_scores = np.stack(
-                        tuple(decision_scores),
-                        axis=0,
-                    )
-
-                    detections = find_detections(
+                # Whisper trigger: max-aggregated per class, independent of
+                # human_speech's P2 mean/threshold used for the detections
+                # list above, so a brief clear utterance in one window still
+                # fires Whisper even if the block-mean stays under 0.50.
+                speech_detected = any(
+                    aggregate_class_score(
                         decision_scores=stacked_scores,
-                        class_names=self.class_names,
-                        class_lookup=self.class_lookup,
-                        priority_thresholds=(
-                            self.priority_thresholds
-                        ),
-                        aggregation_methods=(
-                            self.aggregation_methods
-                        ),
-                        top_k=self.top_k,
+                        class_index=class_index,
+                        method="max",
                     )
+                    >= self.speech_trigger_threshold
+                    for class_index in self.speech_class_indices
+                )
 
-                    decision_number += 1
+                decision_number += 1
 
-                    latest_result = self._build_result(
-                        decision_number=decision_number,
-                        detections=detections,
-                        inference_ms=inference_ms,
-                        total_window_count=(
-                            total_window_count
-                        ),
-                        dropped_chunks=(
-                            self.audio_hub.dropped_chunks
-                        ),
-                    )
+                latest_result = self._build_result(
+                    decision_number=decision_number,
+                    detections=detections,
+                    speech_detected=speech_detected,
+                    inference_ms=(
+                        inference_ms_total
+                        / self.windows_per_block
+                    ),
+                    total_window_count=(
+                        total_window_count
+                    ),
+                    dropped_chunks=(
+                        self.audio_hub.dropped_chunks
+                    ),
+                )
 
-                    with self._result_lock:
-                        self._latest_result = latest_result
+                with self._result_lock:
+                    self._latest_result = latest_result
 
-                    windows_since_decision = 0
+                # Jump to the next block on the fixed block_samples grid.
+                # The trailing (block_samples - block_span_samples)
+                # leftover of this block is intentionally left unanalyzed
+                # so the next block still starts exactly block_seconds
+                # after this one.
+                block_start_sample += self.block_samples
 
-                    retain_count = (
-                        self.decision_window_count
-                        - self.decision_stride
-                    )
+                trim = block_start_sample - buffer_start_sample
+                if trim > 0:
+                    sample_buffer = sample_buffer[trim:]
+                    buffer_start_sample += trim
 
-                    if retain_count == 0:
-                        decision_scores.clear()
-                    else:
-                        retained = list(
-                            decision_scores
-                        )[-retain_count:]
-
-                        decision_scores.clear()
-                        decision_scores.extend(retained)
-
-                    if latest_result["speech_detected"] and self.on_speech_detected:
-                        try:
-                            self.on_speech_detected()
-                        except Exception as exc:
-                            print(f"[npu_handler] speech callback error: {exc}")
+                if latest_result["speech_detected"] and self.on_speech_detected:
+                    try:
+                        self.on_speech_detected()
+                    except Exception as exc:
+                        print(f"[npu_handler] speech callback error: {exc}")
 
         except Exception as exc:
             with self._result_lock:
@@ -1092,15 +1125,11 @@ class YamnetEngine(LiveAudioBackend):
         self,
         decision_number: int,
         detections: list[Detection],
+        speech_detected: bool,
         inference_ms: float,
         total_window_count: int,
         dropped_chunks: int,
     ) -> dict:
-        speech_detected = any(
-            detection.category == "human_speech"
-            for detection in detections
-        )
-
         high_priority_detected = any(
             detection.priority == "P1"
             for detection in detections

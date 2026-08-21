@@ -21,16 +21,19 @@ live_inference:
   window_seconds: 0.96
   hop_seconds: 0.48
 
-  # Number of YAMNet window outputs averaged for one decision.
-  # 9 windows * 0.48s hop + 0.96s window = 4.80s per decision (~5s clip).
-  decision_window_count: 9
-
-  # Number of new window inferences required before another decision.
-  # example:
-  # 9 -> windows 1-9, then 10-18, then 19-27 (no overlap, stride = count)
-  # 5 -> windows 1-9, then 6-14, then 11-19 (~50% overlap between decisions)
-  # 1 -> rolling windows 1-9, then 2-10, then 3-11
-  decision_stride: 5
+  # Wall-clock length of one decision block, anchored to a fixed grid
+  # (block N starts at N * block_seconds) so YAMNet decisions line up with
+  # the camera's non-overlapping 5s video clips (CLIP_DURATION_SEC in
+  # services/camera/main.py), which each contribute a single middle-frame
+  # sample to InternVL/VideoMAE.
+  #
+  # Within a block, YAMNet still rolls/overlaps at the window level: as
+  # many 0.96s windows fit on the 0.48s hop grid as possible
+  # (floor((block_samples - window_samples) / hop_samples) + 1 = 9 windows,
+  # spanning 4.80s of this 5.00s block). The trailing 0.20s that doesn't
+  # fit another full window is discarded rather than rolling into the next
+  # block, so every block still starts exactly block_seconds after the last.
+  block_seconds: 5.0
 
   # Number of classes shown for each decision.
   top_k: 10
@@ -50,6 +53,15 @@ live_inference:
     P3: 0.65
     P4: 1.00
 
+  # Controls only whether Whisper is triggered, independent of the P1-P4
+  # priority_thresholds/aggregation above (human_speech is still evaluated
+  # under its own P2 mean/0.50 for the regular detections/top_k list).
+  # Always max-aggregated across the block's windows, so a brief clear
+  # utterance triggers even if it's surrounded by silence in the same
+  # ~5s block.
+  speech_trigger:
+    threshold: 0.3 # increase to reduce false positives, decrease to reduce false negatives
+
 whisper:
   # Seconds of audio kept before speech onset, prepended to every
   # transcribed segment so words spoken right as YAMNet triggers aren't cut
@@ -58,9 +70,10 @@ whisper:
 
   # Seconds of continued silence (no further "human_speech" decisions from
   # YAMNet) required before a segment is closed out and sent to Whisper.
-  # This must also exceed YAMNet's decision cadence (decision_stride times
-  # hop_seconds), otherwise continuous speech can be split between decisions.
-  post_roll_s: 3.0
+  # This must also exceed YAMNet's decision cadence (live_inference.
+  # block_seconds, currently 5.0s), otherwise continuous speech can be
+  # split between decisions.
+  post_roll_s: 6.0
 
   # Safety cap: a segment is finalized and transcribed even if YAMNet keeps
   # reporting speech past this length, so one long conversation doesn't grow
