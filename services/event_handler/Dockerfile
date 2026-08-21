@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py video_helper.py audio_helper.py severity.py ppe_tracking.py config_loader.py config.cfg ./
+COPY main.py video_helper.py audio_helper.py severity.py ppe_tracking.py action_fusion.py config_loader.py config.cfg ./
 
 EXPOSE 8082
 CMD ["python", "main.py"]

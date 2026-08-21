@@ -96,7 +96,7 @@ DINO_DEVICE = os.environ.get("DINO_DEVICE", "sakura2")
 VISION_MODEL_PATH = os.environ.get("VISION_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "vision_model.onnx"))
 EMBED_MODEL_PATH = os.environ.get("EMBED_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "deploy_internvl3_5-4B_embed"))
 MLP_MODEL_PATH = os.environ.get("MLP_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "deploy_internvl3_5-4B_mlp"))
-LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "deploy_internvl3_5-4B_language_sl16_kv1024"))
+LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "deploy_internvl3_5-4B_finetuned_language_sl16_kv1024"))
 INTERNVL_TARGET = os.environ.get("INTERNVL_TARGET", "ip")
 INTERNVL_DEVICE = os.environ.get("INTERNVL_DEVICE", "sakura2")
 

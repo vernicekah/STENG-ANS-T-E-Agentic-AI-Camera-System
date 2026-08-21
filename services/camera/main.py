@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -48,15 +49,49 @@ CLIP_RETENTION_DAYS = float(os.environ.get("CLIP_RETENTION_DAYS", _cam_cfg.get("
 CLIPS_MAX_SIZE_GB = float(os.environ.get("CLIPS_MAX_SIZE_GB", _cam_cfg.get("clips_max_size_gb")))
 CAMERA_ID = os.environ.get("CAMERA_ID", "Camera02")
 UPLOAD_TO_DASHBOARD = os.environ.get("UPLOAD_TO_DASHBOARD", "true").lower() in {"1", "true", "yes", "on"}
-DASHBOARD_API_BASE_URL = os.environ.get("DASHBOARD_API_BASE_URL", "http://192.168.0.100/api").rstrip("/")
+DASHBOARD_API_BASE_URL = os.environ.get("DASHBOARD_API_BASE_URL", "http://dashboard.local/api").rstrip("/")
 CAMERA_API_KEY = os.environ.get("CAMERA_API_KEY", "")
 WARMUP_FRAMES = 5
+
+# Low-latency RTSP publishing to MediaMTX on the dashboard host.
+# The camera process continues to own /dev/video0; no second webcam reader is
+# created. Frames from capture_loop are copied into a tiny latest-frame queue.
+RTSP_STREAM_ENABLED = os.environ.get(
+    "RTSP_STREAM_ENABLED", "true"
+).lower() in {"1", "true", "yes", "on"}
+RTSP_BASE_URL = os.environ.get(
+    "RTSP_BASE_URL", "rtsp://dashboard.local:8554"
+).rstrip("/")
+RTSP_URL = os.environ.get(
+    "RTSP_URL", f"{RTSP_BASE_URL}/{CAMERA_ID}"
+)
+RTSP_WIDTH = int(os.environ.get("RTSP_WIDTH", "1280"))
+RTSP_HEIGHT = int(os.environ.get("RTSP_HEIGHT", "720"))
+RTSP_FPS = max(1, int(os.environ.get("RTSP_FPS", "15")))
+RTSP_BITRATE = os.environ.get("RTSP_BITRATE", "2000k")
+RTSP_RESTART_DELAY_SEC = float(
+    os.environ.get("RTSP_RESTART_DELAY_SEC", "2")
+)
+
+# ai_agent forwards /frames and /clips to event_handler with a 30s timeout
+# (EVENT_HANDLER_TIMEOUT there) while its own NPU/InternVL inference chain
+# runs. These must stay above that ceiling, or camera gives up and closes the
+# socket before ai_agent can write its response back -- which just shows up
+# here as a spurious BrokenPipeError on the ai_agent side, not an actual
+# failure of either service.
+FRAME_SUBMIT_TIMEOUT_SEC = float(os.environ.get("FRAME_SUBMIT_TIMEOUT_SEC", "35"))
+CLIP_SUBMIT_TIMEOUT_SEC = float(os.environ.get("CLIP_SUBMIT_TIMEOUT_SEC", "35"))
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
 
 _latest_frame_lock = threading.Lock()
 _latest_frame_jpg = None
+
+# At most two raw frames are retained for the RTSP publisher. If FFmpeg or the
+# network falls behind, stale frames are dropped instead of blocking capture,
+# clip recording, or NPU/event processing.
+_rtsp_frame_queue: queue.Queue = queue.Queue(maxsize=2)
 
 # raw (unannotated) frame, kept for mark_non_suspicious() -- an "claimed"
 # verdict arrives on the OverlayHandler's own request thread, not the
@@ -128,6 +163,175 @@ def set_status(status: str, **detail):
         _state["status"] = status
         _state["last_update"] = time.time()
         _state["detail"] = detail
+
+
+def queue_rtsp_frame(frame):
+    """Offer the newest raw camera frame to the RTSP worker without blocking."""
+    if not RTSP_STREAM_ENABLED or frame is None:
+        return
+
+    try:
+        _rtsp_frame_queue.put_nowait(frame.copy())
+        return
+    except queue.Full:
+        pass
+
+    # Drop one stale frame and replace it with the newest.
+    try:
+        _rtsp_frame_queue.get_nowait()
+    except queue.Empty:
+        pass
+
+    try:
+        _rtsp_frame_queue.put_nowait(frame.copy())
+    except queue.Full:
+        # Another producer cannot exist today, but silently drop rather than
+        # ever blocking the camera loop.
+        pass
+
+
+def _rtsp_ffmpeg_command():
+    keyframe_interval = max(RTSP_FPS * 2, 1)
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "bgr24",
+        "-video_size",
+        f"{RTSP_WIDTH}x{RTSP_HEIGHT}",
+        "-framerate",
+        str(RTSP_FPS),
+        "-i",
+        "pipe:0",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-pix_fmt",
+        "yuv420p",
+        "-profile:v",
+        "baseline",
+        "-bf",
+        "0",
+        "-g",
+        str(keyframe_interval),
+        "-keyint_min",
+        str(keyframe_interval),
+        "-sc_threshold",
+        "0",
+        "-b:v",
+        RTSP_BITRATE,
+        "-f",
+        "rtsp",
+        "-rtsp_transport",
+        "tcp",
+        RTSP_URL,
+    ]
+
+
+def _close_rtsp_process(process):
+    if process is None:
+        return
+    try:
+        if process.stdin is not None:
+            process.stdin.close()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+
+def rtsp_publish_loop():
+    """Publish the camera's existing frames to MediaMTX over RTSP.
+
+    This deliberately does not open CAMERA_DEVICE. capture_loop remains the
+    only owner of /dev/video0, which avoids USB camera contention.
+    """
+    if not RTSP_STREAM_ENABLED:
+        print("[camera] RTSP stream disabled")
+        return
+
+    if shutil.which("ffmpeg") is None:
+        print("[camera] RTSP disabled: ffmpeg is not installed in camera image")
+        return
+
+    period = 1.0 / RTSP_FPS
+    process = None
+
+    while True:
+        try:
+            print(
+                f"[camera] RTSP publishing {RTSP_WIDTH}x{RTSP_HEIGHT} "
+                f"@ {RTSP_FPS} FPS {RTSP_BITRATE} -> {RTSP_URL}"
+            )
+            process = subprocess.Popen(
+                _rtsp_ffmpeg_command(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                bufsize=0,
+            )
+
+            next_send = time.monotonic()
+
+            while process.poll() is None:
+                try:
+                    frame = _rtsp_frame_queue.get(timeout=1.0)
+                except queue.Empty:
+                    continue
+
+                # Always send the newest available frame.
+                while True:
+                    try:
+                        frame = _rtsp_frame_queue.get_nowait()
+                    except queue.Empty:
+                        break
+
+                now = time.monotonic()
+                if now < next_send:
+                    time.sleep(next_send - now)
+
+                if frame.shape[1] != RTSP_WIDTH or frame.shape[0] != RTSP_HEIGHT:
+                    frame = cv2.resize(
+                        frame,
+                        (RTSP_WIDTH, RTSP_HEIGHT),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
+
+                frame = np.ascontiguousarray(frame, dtype=np.uint8)
+
+                if process.stdin is None:
+                    raise BrokenPipeError("FFmpeg stdin is unavailable")
+
+                process.stdin.write(frame.tobytes())
+                next_send = max(next_send + period, time.monotonic())
+
+            raise RuntimeError(
+                f"FFmpeg exited with code {process.returncode}"
+            )
+
+        except (BrokenPipeError, OSError, RuntimeError) as exc:
+            print(
+                f"[camera] RTSP publisher disconnected ({exc}); "
+                f"retrying in {RTSP_RESTART_DELAY_SEC:.1f}s"
+            )
+        finally:
+            _close_rtsp_process(process)
+            process = None
+
+        time.sleep(max(0.2, RTSP_RESTART_DELAY_SEC))
 
 
 def set_latest_frame(frame):
@@ -322,7 +526,7 @@ def _post_json(url, payload, timeout=5):
         return json.loads(response.read().decode("utf-8"))
 
 
-def send_frame_to_event_handler(frame, unattended_keys=None, timeout=5):
+def send_frame_to_event_handler(frame, unattended_keys=None, timeout=FRAME_SUBMIT_TIMEOUT_SEC):
     """POST a single captured frame to event_handler, which republishes it
     to Kafka and runs downstream detection. `unattended_keys` (grid_x,
     grid_y) tuples, when given, let event_handler surface which objects this
@@ -397,7 +601,7 @@ def receive_unattended_verdict(key, verdict):
         raise ValueError(f"unknown verdict {verdict!r}")
 
 
-def send_clip_to_event_handler(clip_path, timeout=10):
+def send_clip_to_event_handler(clip_path, timeout=CLIP_SUBMIT_TIMEOUT_SEC):
     """POST a saved MP4 clip to the local event_handler service."""
     with open(clip_path, "rb") as f:
         clip_b64 = base64.b64encode(f.read()).decode("ascii")
@@ -660,6 +864,7 @@ def capture_loop(cap):
             while time.time() - clip_start < CLIP_DURATION_SEC:
                 frame = capture_image(cap)
                 frames.append(frame)
+                queue_rtsp_frame(frame)
                 set_latest_raw_frame(frame)
                 with _detector_lock:
                     annotated, unattended = _unattended_detector.process_frame(frame)
@@ -703,6 +908,7 @@ def capture_loop(cap):
             delay_start = time.time()
             while time.time() - delay_start < CAPTURE_DELAY_SEC:
                 frame = capture_image(cap)
+                queue_rtsp_frame(frame)
                 set_latest_raw_frame(frame)
                 with _detector_lock:
                     annotated, unattended = _unattended_detector.process_frame(frame)
@@ -714,6 +920,12 @@ def capture_loop(cap):
 def main():
     threading.Thread(target=serve_http, daemon=True).start()
     threading.Thread(target=serve_overlay_http, daemon=True).start()
+    if RTSP_STREAM_ENABLED:
+        threading.Thread(
+            target=rtsp_publish_loop,
+            name="camera-rtsp-publisher",
+            daemon=True,
+        ).start()
 
     cap = open_camera()
     warm_up_camera(cap)

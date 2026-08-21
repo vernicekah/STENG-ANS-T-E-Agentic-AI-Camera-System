@@ -37,6 +37,8 @@ NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_u
 NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", CONFIG.get("npu", "videomae_url"))
 NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_YAMNET_URL = os.environ.get("NPU_YAMNET_URL", CONFIG.get("npu", "yamnet_url"))
+NPU_INTERNVL_URL = os.environ.get("NPU_INTERNVL_URL", CONFIG.get("npu", "internvl_url"))
+DEFAULT_INTERNVL_PROMPT = "Describe what is happening in this image in one sentence."
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
 CAMERA_UNATTENDED_VERDICT_URL = os.environ.get(
@@ -67,6 +69,26 @@ _state = {"status": "starting", "last_update": None, "detail": {}}
 
 _buffer_lock = threading.Lock()
 _buffer_items = []  # list of {"kind", "data", "dhashes", "score"}, capped at BUFFER_QUEUE_MAXSIZE
+
+# Latest domain config handed down by ai_agent (now the front of the
+# pipeline -- see /frames, /clips) on every request: which yoloe classes and
+# internvl prompt fit the currently-active domain (construction/road/street).
+# One shared value, not per-buffered-item, since the domain changes rarely
+# (a live agent.domain switch) relative to per-frame traffic -- same
+# assumption ai_agent's old push_yoloe_classes() made about npu_handler's
+# yoloe engine being shared, single-instance state.
+_domain_config_lock = threading.Lock()
+_domain_config = {"domain": None, "yoloe_classes": None, "internvl_prompt": None}
+
+
+def set_domain_config(config: dict):
+    with _domain_config_lock:
+        _domain_config.update(config or {})
+
+
+def get_domain_config() -> dict:
+    with _domain_config_lock:
+        return dict(_domain_config)
 
 
 def set_status(status: str, **detail):
@@ -286,6 +308,12 @@ class Handler(BaseHTTPRequestHandler):
             # reviews /activity/stream has the key to reference when it
             # publishes an ignore/claimed verdict to OPERATOR_DECISIONS_TOPIC
             unattended_keys = payload.get("unattended_keys")
+            # ai_agent (now in front of event_handler) attaches its current
+            # domain's yoloe classes / internvl prompt to every request --
+            # see set_domain_config() and npu_worker()'s send_to_npu call.
+            domain_config = payload.get("domain_config")
+            if domain_config:
+                set_domain_config(domain_config)
 
             add_to_internal_buffer(data, kind=kind, unattended=bool(unattended_keys)) # kind = "clip" or "frame" depend on the route received from camera
             publish_activity(
@@ -322,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=False):
+def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=False, classes=None):
     """POST data to one of npu_handler's /infer/* routes.
 
     Single frames go through the image_b64 field; clips are decoded into
@@ -340,6 +368,12 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=Fa
     the moment something happens, not the whole clip. Leave it False for
     yoloe: PPE tracking (ppe_tracking.track_frames) needs every frame for
     frame-to-frame continuity when tracking people across the clip.
+
+    `classes` (yoloe only): explicitly set on every call from the domain
+    config ai_agent attached to this request (see get_domain_config()),
+    rather than relying on npu_handler's yoloe engine keeping whatever
+    classes the last caller set -- avoids that shared state trailing behind
+    the currently-active domain.
     """
     url = url or NPU_HANDLER_URL
     try:
@@ -348,6 +382,8 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=Fa
             body = {"frames_b64": frames_b64}
         else:
             body = {"image_b64": base64.b64encode(data).decode("ascii")}
+        if classes:
+            body["classes"] = classes
 
         payload = json.dumps(body).encode("utf-8")
         publish_activity("out", target="npu_handler", engine=engine, kind=kind, bytes=len(payload))
@@ -369,6 +405,50 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=Fa
         publish_activity("in", source="npu_handler", engine=engine, kind=kind, error=str(exc))
         print(f"[event_handler] Failed to send to NPU ({engine}): {exc}")
 
+
+
+def call_internvl(data, kind="frame"):
+    """POST a single representative frame to npu_handler's /infer/internvl,
+    prompted with the active domain's internvl_prompt (see
+    get_domain_config(), set by ai_agent -- now the front of the pipeline --
+    on every /frames, /clips request). Called first, ahead of every other
+    engine, so a free-form description of the scene is available before
+    yoloe/videomae/xclip/yamnet run, regardless of which domain is active.
+
+    A clip's own last frame stands in for the whole clip -- same choice
+    npu_worker() already makes when building event_payload's frame_b64 --
+    rather than InternVL's infer_clip, which runs the model once per frame
+    and would be far too slow for a ~50-frame clip.
+    """
+    try:
+        if kind == "clip":
+            frame_b64 = extract_clip_frames_b64(data)[-1]
+        else:
+            frame_b64 = base64.b64encode(data).decode("ascii")
+    except Exception as exc:
+        print(f"[event_handler] internvl: failed to extract a frame from {kind}: {exc}")
+        return None
+
+    prompt = get_domain_config().get("internvl_prompt") or DEFAULT_INTERNVL_PROMPT
+
+    try:
+        body = {"image_b64": frame_b64, "text": prompt}
+        payload = json.dumps(body).encode("utf-8")
+        publish_activity("out", target="npu_handler", engine="internvl", kind=kind, bytes=len(payload))
+        request = urllib.request.Request(
+            NPU_INTERNVL_URL, data=payload, headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=NPU_REQUEST_TIMEOUT) as response:
+            result = json.loads(response.read())
+            publish_activity(
+                "in", source="npu_handler", engine="internvl", kind=kind,
+                mode=result.get("mode"), latency_ms=result.get("latency_ms"),
+            )
+            return result
+    except Exception as exc:
+        publish_activity("in", source="npu_handler", engine="internvl", kind=kind, error=str(exc))
+        print(f"[event_handler] Failed to send to NPU (internvl): {exc}")
+        return None
 
 
 def send_audio_to_npu(clip_bytes):
@@ -624,7 +704,13 @@ def npu_worker():
             _shutdown_event.wait(0.1)
             continue
         kind, data = item
-        result = send_to_npu(data, kind=kind)
+
+        internvl_result = call_internvl(data, kind=kind)
+        if internvl_result is not None:
+            print(f"[event_handler] internvl result: mode={internvl_result.get('mode')} "
+                  f"text={internvl_result.get('outputs', {}).get('text')}")
+
+        result = send_to_npu(data, kind=kind, classes=get_domain_config().get("yoloe_classes"))
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")
             raise_ppe_warning(kind, result)
@@ -682,6 +768,10 @@ def npu_worker():
                 "kind": kind,
                 "event_type": event_type,
                 "frame_b64": frame_b64,
+                "internvl": {
+                    "mode": internvl_result.get("mode"),
+                    "text": internvl_result.get("outputs", {}).get("text"),
+                } if internvl_result else None,
                 "videomae": {
                     "mode": videomae_result.get("mode"),
                     "predictions": videomae_result.get("outputs", {}).get("predictions"),

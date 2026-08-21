@@ -29,8 +29,15 @@ services:
       # start regardless of whether the app ends up touching them
       CAMERA_TEST_MODE: ${CAMERA_TEST_MODE:-false}
       TEST_VIDEO_PATH: /app/test_video.mp4
-      EVENT_HANDLER_URL: ${EVENT_HANDLER_URL:-http://event_handler:8082/frames}
-      EVENT_HANDLER_CLIPS_URL: ${EVENT_HANDLER_CLIPS_URL:-http://event_handler:8082/clips}
+      # camera now posts to ai_agent first (perceive -> decide domain config
+      # -> forward to event_handler), not event_handler directly -- see
+      # services/ai_agent/main.py.
+      EVENT_HANDLER_URL: ${EVENT_HANDLER_URL:-http://ai_agent:8083/frames}
+      # CAMERA_EVENT_HANDLER_CLIPS_URL (not EVENT_HANDLER_CLIPS_URL) -- ai_agent's
+      # own block below reads the same container-side var name EVENT_HANDLER_CLIPS_URL
+      # from a *different* host var, so a single .env value can't silently
+      # collide across both blocks and make ai_agent forward clips to itself.
+      EVENT_HANDLER_CLIPS_URL: ${CAMERA_EVENT_HANDLER_CLIPS_URL:-http://ai_agent:8083/clips}
       # npu_handler runs as a local host process now (see
       # services/npu_handler/README.md), not a compose service -- reach it
       # via the container-to-host gateway (extra_hosts below), not the old
@@ -38,8 +45,26 @@ services:
       NPU_HANDLER_URL: ${NPU_HANDLER_URL:-http://host.docker.internal:8084/infer/yoloe}
       NPU_VIDEOMAE_URL: ${NPU_VIDEOMAE_URL:-http://host.docker.internal:8084/infer/videomae}
       UPLOAD_TO_DASHBOARD: ${UPLOAD_TO_DASHBOARD:-true}
-      DASHBOARD_API_BASE_URL: ${DASHBOARD_API_BASE_URL:-http://192.168.0.109/api}
+      DASHBOARD_API_BASE_URL: ${DASHBOARD_API_BASE_URL:-http://dashboard.local/api}
       CAMERA_API_KEY: ${CAMERA_API_KEY}
+
+      # Publishes the camera's live feed to MediaMTX on the dashboard host.
+      # Stream path is automatically /<CAMERA_ID>.
+      RTSP_STREAM_ENABLED: ${RTSP_STREAM_ENABLED:-true}
+      RTSP_BASE_URL: ${RTSP_BASE_URL:-rtsp://dashboard.local:8554}
+      RTSP_WIDTH: ${RTSP_WIDTH:-1280}
+      RTSP_HEIGHT: ${RTSP_HEIGHT:-720}
+      RTSP_FPS: ${RTSP_FPS:-15}
+      RTSP_BITRATE: ${RTSP_BITRATE:-2000k}
+      RTSP_RESTART_DELAY_SEC: ${RTSP_RESTART_DELAY_SEC:-2}
+
+      # Must stay above event_handler's EVENT_HANDLER_TIMEOUT (see ai_agent
+      # below, default 30s) or camera gives up on a slow NPU/InternVL request
+      # before ai_agent can respond -- surfaces as a harmless-but-noisy
+      # BrokenPipeError in ai_agent's logs, not an actual failure.
+      FRAME_SUBMIT_TIMEOUT_SEC: ${FRAME_SUBMIT_TIMEOUT_SEC:-35}
+      CLIP_SUBMIT_TIMEOUT_SEC: ${CLIP_SUBMIT_TIMEOUT_SEC:-35}
+
       CAPTURE_INTERVAL_SEC: ${CAPTURE_INTERVAL_SEC:-0.05}
       CLIP_DURATION_SEC: ${CLIP_DURATION_SEC:-5}
       CAPTURE_DELAY_SEC: ${CAPTURE_DELAY_SEC:-10}
@@ -49,8 +74,9 @@ services:
       OVERLAY_STREAM_PORT: 8085
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "dashboard.local:${DASHBOARD_IP:-10.61.176.70}"
     depends_on:
-      - event_handler
+      - ai_agent
     restart: unless-stopped
 
   event_handler:
@@ -59,7 +85,7 @@ services:
     ports:
       - "8082:8082"
     environment:
-      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-192.168.0.109:9092}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-dashboard.local:9092}
       CAMERA_TOPIC: ${CAMERA_TOPIC:-camera.frames}
       CLIPS_TOPIC: ${CLIPS_TOPIC:-camera.clips}
       EVENTS_TOPIC: ${EVENTS_TOPIC:-events.detected}
@@ -68,6 +94,7 @@ services:
       SERVICE_PORT: 8082
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "dashboard.local:${DASHBOARD_IP:-10.61.176.70}"
     restart: unless-stopped
 
   ai_agent:
@@ -76,20 +103,30 @@ services:
     ports:
       - "8083:8083"
     environment:
-      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-192.168.0.109:9092}
-      EVENTS_TOPIC: ${EVENTS_TOPIC:-events.detected}
-      RESULTS_TOPIC: ${RESULTS_TOPIC:-agent.results}
-      # local rule-based routing only (main.py's ROUTING table) -- no cloud
-      # LLM call, so no API key needed here
-      NPU_HANDLER_BASE_URL: ${NPU_HANDLER_BASE_URL:-http://host.docker.internal:8084}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-dashboard.local:9092}
+      # ai_agent is now the front of the pipeline (camera -> ai_agent ->
+      # event_handler) -- it attaches the active domain's config
+      # (yoloe classes, internvl prompt) to every /frames, /clips request
+      # and forwards it on, rather than calling npu_handler itself.
+      EVENT_HANDLER_FRAMES_URL: ${EVENT_HANDLER_FRAMES_URL:-http://event_handler:8082/frames}
+      # AI_AGENT_EVENT_HANDLER_CLIPS_URL (not EVENT_HANDLER_CLIPS_URL) -- see
+      # the comment on camera's EVENT_HANDLER_CLIPS_URL above; this used to
+      # share a host var name with camera's clips URL, so .env's value meant
+      # for camera silently overrode this default too, making ai_agent POST
+      # every clip back to itself in an unbounded forwarding loop.
+      EVENT_HANDLER_CLIPS_URL: ${AI_AGENT_EVENT_HANDLER_CLIPS_URL:-http://event_handler:8082/clips}
       SERVICE_PORT: 8083
-      # startup domain (street/construction/road, see DOMAIN_ROUTING in
-      # main.py) -- normally switched live via a message on agent.domain,
-      # but that needs a reachable Kafka broker; this env var picks the
-      # starting domain without one, for local testing
+      # startup domain (street/construction/road, see DOMAIN_YOLOE_CLASSES/
+      # DOMAIN_INTERNVL_PROMPTS in main.py) -- normally switched live via a
+      # message on agent.domain, but that needs a reachable Kafka broker;
+      # this env var picks the starting domain without one, for local
+      # testing
       AGENT_DOMAIN: ${AGENT_DOMAIN:-street}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "dashboard.local:${DASHBOARD_IP:-10.61.176.70}"
+    depends_on:
+      - event_handler
     restart: unless-stopped
 
   # npu_handler is no longer a compose service -- it runs as a plain local
