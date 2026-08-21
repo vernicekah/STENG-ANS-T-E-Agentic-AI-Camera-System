@@ -72,3 +72,13 @@ def load_whisper_settings(config_path: Path) -> dict[str, Any]:
         "min_segment_s": min_segment_s,
         "minimum_audio_level": minimum_audio_level,
     }
+
+
+def transcribe(pipeline, generate_kwargs: dict, audio: np.ndarray) -> str:
+    """Run a loaded MERA ASR pipeline over one audio array."""
+    if pipeline is None:
+        raise RuntimeError("Whisper pipeline is not loaded.")
+    result = pipeline(audio.astype(np.float32), generate_kwargs=generate_kwargs)
+    if not isinstance(result, dict):
+        raise RuntimeError("Whisper returned an unexpected result format.")
+    return str(result.get("text", "")).strip()

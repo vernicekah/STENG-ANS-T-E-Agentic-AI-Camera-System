@@ -24,17 +24,19 @@ from collections import deque
 import tensorflow as tf
 from live_audio import AudioHub, AudioSettings
 from yamnet_utils import (
-    Detection,
     aggregate_class_score,
+    build_yamnet_result,
     find_detections,
+    format_detections,
+    has_high_priority_detection,
     load_audio_lookup,
     load_class_names,
-    load_yaml,
-    validate_aggregation_methods,
+    load_yamnet_settings,
     validate_lookup_classes,
 )
 from whisper_utils import audio_level, load_whisper_settings, parse_device_ids
-from distilbert_utils import DistilBertTextClassifier
+from whisper_utils import transcribe as whisper_transcribe
+from distilbert_utils import DistilBertTextClassifier, classify_with_alert
 
 
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8084"))
@@ -699,9 +701,10 @@ class YamnetEngine(LiveAudioBackend):
         self.lookup_path = Path(lookup_path)
         self.config_path = Path(config_path)
 
-        # Called (no args) whenever a decision flags human_speech, so
-        # WhisperEngine can start/extend a transcription segment without
-        # YamnetEngine needing to know anything about Whisper.
+        # Called with the block's raw audio (np.ndarray) whenever a decision
+        # flags human_speech, so callers can e.g. extend a live transcription
+        # segment and/or transcribe this block directly -- YamnetEngine
+        # itself stays unaware of what any listener does with the signal.
         self.on_speech_detected = on_speech_detected
 
         self.model = None
@@ -751,114 +754,16 @@ class YamnetEngine(LiveAudioBackend):
         )
 
     def _load(self) -> None:
-        config = load_yaml(self.config_path)
+        settings = load_yamnet_settings(self.config_path)
 
-        audio_config = config.get("audio", {})
-        live_config = config.get(
-            "live_inference",
-            {},
-        )
-
-        sample_rate = int(
-            audio_config.get("sample_rate", 16000)
-        )
-
-        device = audio_config.get("device")
-
-        window_seconds = float(
-            live_config.get("window_seconds", 0.96)
-        )
-
-        hop_seconds = float(
-            live_config.get("hop_seconds", 0.48)
-        )
-
-        block_seconds = float(
-            live_config.get("block_seconds", 5.0)
-        )
-
-        self.top_k = int(live_config.get("top_k", 10))
-
-        warmup_runs = int(
-            live_config.get("warmup_runs", 1)
-        )
-
-        self.priority_thresholds = {
-            str(priority): float(threshold)
-            for priority, threshold
-            in live_config.get(
-                "priority_thresholds",
-                {
-                    "P1": 0.35,
-                    "P2": 0.50,
-                    "P3": 0.65,
-                    "P4": 1.00,
-                },
-            ).items()
-        }
-
-        self.aggregation_methods = {
-            str(priority): str(method).lower()
-            for priority, method
-            in live_config.get(
-                "aggregation",
-                {
-                    "P1": "max",
-                    "P2": "mean",
-                    "P3": "mean",
-                    "P4": "mean",
-                },
-            ).items()
-        }
-
-        speech_trigger_config = live_config.get(
-            "speech_trigger", {}
-        )
-        self.speech_trigger_threshold = float(
-            speech_trigger_config.get("threshold", 0.3)
-        )
-
-        if sample_rate != 16000:
-            raise ValueError(
-                "YAMNet expects a 16,000 Hz waveform."
-            )
-
-        window_samples = round(
-            sample_rate * window_seconds
-        )
-
-        hop_samples = round(
-            sample_rate * hop_seconds
-        )
-
-        block_samples = round(
-            sample_rate * block_seconds
-        )
-
-        if block_samples < window_samples:
-            raise ValueError(
-                "block_seconds must be at least window_seconds."
-            )
-
-        # How many rolling windows fit inside one block; any samples left
-        # over at the end of the block (block doesn't divide evenly into
-        # window + N*hop) are discarded so the *next* block still starts
-        # exactly block_seconds after this one -- keeping YAMNet decisions
-        # aligned to the same block boundaries as the camera's non-
-        # overlapping video clips (see CLIP_DURATION_SEC in
-        # services/camera/main.py) instead of drifting with hop_seconds.
-        windows_per_block = (
-            (block_samples - window_samples) // hop_samples
-        ) + 1
-
-        self.window_samples = window_samples
-        self.hop_samples = hop_samples
-        self.block_samples = block_samples
-        self.windows_per_block = windows_per_block
-
-        validate_aggregation_methods(
-            self.aggregation_methods
-        )
+        self.window_samples = settings["window_samples"]
+        self.hop_samples = settings["hop_samples"]
+        self.block_samples = settings["block_samples"]
+        self.windows_per_block = settings["windows_per_block"]
+        self.top_k = settings["top_k"]
+        self.priority_thresholds = settings["priority_thresholds"]
+        self.aggregation_methods = settings["aggregation_methods"]
+        self.speech_trigger_threshold = settings["speech_trigger_threshold"]
 
         if not self.model_path.exists():
             print(
@@ -896,19 +801,14 @@ class YamnetEngine(LiveAudioBackend):
             str(self.model_path)
         )
 
-        self.audio_settings = AudioSettings(
-            sample_rate=sample_rate,
-            channels=1,
-            hop_seconds=hop_seconds,
-            device=device,
-        )
+        self.audio_settings = settings["audio_settings"]
 
         silent_waveform = np.zeros(
             self.window_samples,
             dtype=np.float32,
         )
 
-        for _ in range(warmup_runs):
+        for _ in range(settings["warmup_runs"]):
             self.model(silent_waveform)
 
         print("[npu_handler] YAMNet loaded")
@@ -1071,7 +971,7 @@ class YamnetEngine(LiveAudioBackend):
 
                 decision_number += 1
 
-                latest_result = self._build_result(
+                latest_result = build_yamnet_result(
                     decision_number=decision_number,
                     detections=detections,
                     speech_detected=speech_detected,
@@ -1090,6 +990,17 @@ class YamnetEngine(LiveAudioBackend):
                 with self._result_lock:
                     self._latest_result = latest_result
 
+                # Captured before the trim below so callers get exactly the
+                # audio these windows were run on -- block_span_samples
+                # (~4.8s at the default config), not the nominal
+                # block_seconds (5.0s), since the trailing leftover is
+                # discarded unanalyzed (see the trim comment further down).
+                block_audio = None
+                if speech_detected:
+                    block_audio = sample_buffer[
+                        block_offset:block_offset + block_span_samples
+                    ].astype(np.float32).copy()
+
                 # Jump to the next block on the fixed block_samples grid.
                 # The trailing (block_samples - block_span_samples)
                 # leftover of this block is intentionally left unanalyzed
@@ -1104,7 +1015,7 @@ class YamnetEngine(LiveAudioBackend):
 
                 if latest_result["speech_detected"] and self.on_speech_detected:
                     try:
-                        self.on_speech_detected()
+                        self.on_speech_detected(block_audio)
                     except Exception as exc:
                         print(f"[npu_handler] speech callback error: {exc}")
 
@@ -1121,41 +1032,57 @@ class YamnetEngine(LiveAudioBackend):
                 f"[npu_handler] YAMNet error: {exc}"
             )
 
-    def _build_result(
-        self,
-        decision_number: int,
-        detections: list[Detection],
-        speech_detected: bool,
-        inference_ms: float,
-        total_window_count: int,
-        dropped_chunks: int,
-    ) -> dict:
-        high_priority_detected = any(
-            detection.priority == "P1"
-            for detection in detections
+    def infer_clip_audio(self, waveform: np.ndarray) -> dict:
+        """Run YAMNet once over a whole clip's waveform, instead of the live
+        loop's block-by-block windowing. Stateless and independent of the
+        live loop's thread/lock state -- mirrors the vision engines' infer()
+        contract (DinoEngine, InternVLEngine, etc.): one call in, one result
+        dict out. Uses the same speech-detection criteria as the live loop
+        (max-aggregated per-class score against speech_trigger_threshold).
+        """
+        if not self.is_loaded:
+            return {
+                "status": "error",
+                "mode": "yamnet_clip",
+                "message": "YAMNet model not loaded",
+            }
+
+        if waveform.size < self.window_samples:
+            waveform = np.pad(waveform, (0, self.window_samples - waveform.size))
+
+        inference_start = time.perf_counter()
+        scores, _, _ = self.model(waveform.astype(np.float32))
+        inference_ms = (time.perf_counter() - inference_start) * 1000
+
+        stacked_scores = scores.numpy()
+
+        detections = find_detections(
+            decision_scores=stacked_scores,
+            class_names=self.class_names,
+            class_lookup=self.class_lookup,
+            priority_thresholds=self.priority_thresholds,
+            aggregation_methods=self.aggregation_methods,
+            top_k=self.top_k,
+        )
+
+        speech_detected = any(
+            aggregate_class_score(
+                decision_scores=stacked_scores,
+                class_index=class_index,
+                method="max",
+            )
+            >= self.speech_trigger_threshold
+            for class_index in self.speech_class_indices
         )
 
         return {
-            "status": "running",
-            "mode": "live_yamnet",
-            "decision_number": decision_number,
-            "total_window_count": total_window_count,
+            "status": "success",
+            "mode": "yamnet_clip",
             "inference_ms": inference_ms,
             "speech_detected": speech_detected,
             "call_whisper": speech_detected,
-            "high_priority_detected": (
-                high_priority_detected
-            ),
-            "dropped_audio_chunks": dropped_chunks,
-            "detections": [
-                {
-                    "class_name": detection.class_name,
-                    "score": detection.score,
-                    "category": detection.category,
-                    "priority": detection.priority,
-                }
-                for detection in detections
-            ],
+            "high_priority_detected": has_high_priority_detection(detections),
+            "detections": format_detections(detections),
             "timestamp": time.time(),
         }
 
@@ -1215,7 +1142,32 @@ class WhisperEngine(LiveAudioBackend):
             "transcript": "",
         }
 
+        # Clip mode: a separate worker thread transcribes audio clips handed
+        # to it via transcribe_clip() (e.g. YAMNet-triggered blocks), fully
+        # independent of the live mic loop above -- works whether or not
+        # start()/stop() (live mode) has ever been called, and never blocks
+        # the caller. Kept in its own result slot so clip-mode transcripts
+        # don't overwrite the live loop's _latest_result.
+        self._clip_queue: queue.Queue[tuple[np.ndarray, int]] = queue.Queue(maxsize=5)
+        self._clip_thread: threading.Thread | None = None
+        self._clip_stop_event = threading.Event()
+        self._clip_result_lock = threading.Lock()
+        self._clip_segment_number = 0
+        self._latest_clip_result = {
+            "status": "starting",
+            "mode": "clip_whisper",
+            "transcript": "",
+        }
+
         self._load(warmup=warmup, warmup_duration_s=warmup_duration_s)
+
+        if self.is_loaded:
+            self._clip_thread = threading.Thread(
+                target=self._run_clip_worker,
+                name="whisper-clip-worker",
+                daemon=True,
+            )
+            self._clip_thread.start()
 
     @property
     def is_loaded(self) -> bool:
@@ -1270,8 +1222,10 @@ class WhisperEngine(LiveAudioBackend):
 
         if warmup and warmup_duration_s > 0:
             try:
-                self._transcribe(
-                    np.zeros(round(sample_rate * warmup_duration_s), dtype=np.float32)
+                whisper_transcribe(
+                    self.pipeline,
+                    self.generate_kwargs,
+                    np.zeros(round(sample_rate * warmup_duration_s), dtype=np.float32),
                 )
             except Exception as exc:
                 print(f"[npu_handler] Whisper warm-up warning: {exc}")
@@ -1323,14 +1277,6 @@ class WhisperEngine(LiveAudioBackend):
         with self._result_lock:
             return dict(self._latest_result)
 
-    def _transcribe(self, audio: np.ndarray) -> str:
-        if self.pipeline is None:
-            raise RuntimeError("Whisper pipeline is not loaded.")
-        result = self.pipeline(audio.astype(np.float32), generate_kwargs=self.generate_kwargs)
-        if not isinstance(result, dict):
-            raise RuntimeError("Whisper returned an unexpected result format.")
-        return str(result.get("text", "")).strip()
-
     def _run_live_loop(self) -> None:
         if self.audio_settings is None or self._audio_queue is None:
             return
@@ -1380,51 +1326,85 @@ class WhisperEngine(LiveAudioBackend):
 
     def _finalize_segment(self, chunks: list[np.ndarray], duration_s: float) -> None:
         audio = np.concatenate(chunks).astype(np.float32)
-        level = audio_level(audio)
         self._segment_number += 1
-        base_result = {
-            "mode": "live_whisper",
-            "segment_number": self._segment_number,
-            "duration_s": duration_s,
-            "audio_level": level,
-            "timestamp": time.time(),
-        }
-        if level < self.minimum_audio_level:
-            result = {**base_result, "status": "skipped_silence", "transcript": ""}
-        else:
-            started = time.perf_counter()
-            try:
-                transcript = self._transcribe(audio)
-                result = {
-                    **base_result,
-                    "status": "running",
-                    "transcript": transcript,
-                    "inference_ms": (time.perf_counter() - started) * 1000,
-                }
-                print(f"[npu_handler] Whisper transcript: {transcript}")
-
-                if transcript and self.classifier is not None:
-                    time.sleep(self.npu_release_delay_s)
-                    result["classification"] = self._classify(transcript)
-            except Exception as exc:
-                result = {**base_result, "status": "error", "message": str(exc), "transcript": ""}
-                print(f"[npu_handler] Whisper error: {exc}")
+        result = self._process_clip(
+            audio,
+            mode="live_whisper",
+            extra={"segment_number": self._segment_number, "duration_s": duration_s},
+        )
         with self._result_lock:
             self._latest_result = result
 
-    def _classify(self, transcript: str) -> dict:
+    def transcribe_clip(self, audio: np.ndarray) -> None:
+        """Queue a completed audio clip (e.g. a YAMNet-flagged block) for
+        transcription on the dedicated clip worker thread. Non-blocking and
+        independent of live mode -- works as soon as the model is loaded,
+        whether or not start() has been called. Silently drops the clip if
+        the worker is backlogged, so a slow Whisper never stalls the caller
+        (YAMNet's block loop).
+        """
+        if not self.is_loaded:
+            return
+        self._clip_segment_number += 1
         try:
-            classification = self.classifier.predict(transcript)
-        except Exception as exc:
-            print(f"[npu_handler] DistilBERT classification error: {exc}")
-            return {"status": "error", "message": str(exc)}
+            self._clip_queue.put_nowait((audio.astype(np.float32), self._clip_segment_number))
+        except queue.Full:
+            print("[npu_handler] Whisper clip queue full, dropping clip")
 
-        classification["alert_threshold"] = self.alert_threshold
-        classification["should_alert"] = (
-            classification["label"] != "normal"
-            and classification["confidence"] >= self.alert_threshold
-        )
-        return classification
+    def _run_clip_worker(self) -> None:
+        while not self._clip_stop_event.is_set():
+            try:
+                audio, clip_number = self._clip_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+
+            result = self._process_clip(
+                audio,
+                mode="clip_whisper",
+                extra={"clip_number": clip_number, "duration_s": len(audio) / self.audio_settings.sample_rate},
+            )
+            with self._clip_result_lock:
+                self._latest_clip_result = result
+
+    def stop_clip_worker(self) -> None:
+        self._clip_stop_event.set()
+        if self._clip_thread is not None:
+            self._clip_thread.join(timeout=3.0)
+        self._clip_thread = None
+
+    def get_latest_clip_result(self) -> dict:
+        with self._clip_result_lock:
+            return dict(self._latest_clip_result)
+
+    def _process_clip(self, audio: np.ndarray, mode: str, extra: dict) -> dict:
+        level = audio_level(audio)
+        base_result = {
+            "mode": mode,
+            "audio_level": level,
+            "timestamp": time.time(),
+            **extra,
+        }
+        if level < self.minimum_audio_level:
+            return {**base_result, "status": "skipped_silence", "transcript": ""}
+
+        started = time.perf_counter()
+        try:
+            transcript = whisper_transcribe(self.pipeline, self.generate_kwargs, audio)
+            result = {
+                **base_result,
+                "status": "running",
+                "transcript": transcript,
+                "inference_ms": (time.perf_counter() - started) * 1000,
+            }
+            print(f"[npu_handler] Whisper transcript: {transcript}")
+
+            if transcript and self.classifier is not None:
+                time.sleep(self.npu_release_delay_s)
+                result["classification"] = classify_with_alert(self.classifier, transcript, self.alert_threshold)
+            return result
+        except Exception as exc:
+            print(f"[npu_handler] Whisper error: {exc}")
+            return {**base_result, "status": "error", "message": str(exc), "transcript": ""}
 
 # audio model 
 yamnet_engine = YamnetEngine(
@@ -1468,7 +1448,16 @@ if audio_hub is not None:
     if whisper_engine.is_loaded:
         whisper_engine.attach_audio_hub(audio_hub)
 
-yamnet_engine.on_speech_detected = whisper_engine.notify_speech_detected
+def _on_speech_detected(block_audio: np.ndarray | None) -> None:
+    # Existing live path: unchanged, still just a timing signal.
+    whisper_engine.notify_speech_detected()
+    # New clip path: transcribe the exact block YAMNet just analyzed,
+    # independent of whether live mode is running.
+    if block_audio is not None:
+        whisper_engine.transcribe_clip(block_audio)
+
+
+yamnet_engine.on_speech_detected = _on_speech_detected
 
 # image model
 engines: dict[str, InferenceBackend] = {
@@ -1503,6 +1492,15 @@ class Handler(BaseHTTPRequestHandler):
         live_engine = live_engines.get(self.path)
         if live_engine is not None:
             body = json.dumps(live_engine.get_latest_result()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/audio/whisper/events":
+            body = json.dumps(whisper_engine.get_latest_clip_result()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1598,7 +1596,7 @@ def main():
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
         "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, "
-        "GET /audio/yamnet, GET /audio/whisper)"
+        "GET /audio/yamnet, GET /audio/whisper, GET /audio/whisper/events)"
     )
     try:
         server.serve_forever()
@@ -1606,6 +1604,7 @@ def main():
         server.server_close()
         for engine in live_engines.values():
             engine.stop()
+        whisper_engine.stop_clip_worker()
         if audio_hub is not None:
             audio_hub.stop()
 

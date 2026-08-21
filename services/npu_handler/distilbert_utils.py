@@ -81,3 +81,26 @@ class DistilBertTextClassifier:
             "scores": dict(sorted(scores.items(), key=lambda item: item[1], reverse=True)),
             "device": str(self.device),
         }
+
+
+def classify_with_alert(
+    classifier: "DistilBertTextClassifier",
+    transcript: str,
+    alert_threshold: float,
+) -> dict[str, Any]:
+    """Classify a transcript and attach the alert-threshold decision on top
+    of the raw prediction -- how a WhisperEngine transcript becomes an
+    alert is a property of the classifier's output, not of Whisper.
+    """
+    try:
+        classification = classifier.predict(transcript)
+    except Exception as exc:
+        print(f"[npu_handler] DistilBERT classification error: {exc}")
+        return {"status": "error", "message": str(exc)}
+
+    classification["alert_threshold"] = alert_threshold
+    classification["should_alert"] = (
+        classification["label"] != "normal"
+        and classification["confidence"] >= alert_threshold
+    )
+    return classification
