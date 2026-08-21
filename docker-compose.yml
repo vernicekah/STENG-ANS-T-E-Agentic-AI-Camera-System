@@ -18,6 +18,8 @@ services:
       # mounted unconditionally so toggling test mode doesn't need a compose
       # edit, just an env var
       - ${TEST_VIDEO_HOST_PATH:-./services/camera/True Test.mp4}:/app/test_video.mp4:ro
+      # Use the camera host Avahi daemon for real .local/mDNS resolution.
+      - /run/avahi-daemon:/run/avahi-daemon:ro
     environment:
       CAMERA_ID: ${CAMERA_ID:-Camera02}
       HF_HUB_CACHE: /app/models
@@ -46,7 +48,13 @@ services:
       NPU_VIDEOMAE_URL: ${NPU_VIDEOMAE_URL:-http://host.docker.internal:8084/infer/videomae}
       UPLOAD_TO_DASHBOARD: ${UPLOAD_TO_DASHBOARD:-true}
       DASHBOARD_API_BASE_URL: ${DASHBOARD_API_BASE_URL:-http://dashboard.local/api}
-      CAMERA_API_KEY: ${CAMERA_API_KEY}
+      CAMERA_API_KEY: ${CAMERA_API_KEY:?CAMERA_API_KEY must be set in .env}
+      UPLOAD_TIMEOUT_SEC: ${UPLOAD_TIMEOUT_SEC:-30}
+      SNAPSHOT_UPLOAD_TIMEOUT_SEC: ${SNAPSHOT_UPLOAD_TIMEOUT_SEC:-150}
+      UPLOAD_RETRIES: ${UPLOAD_RETRIES:-3}
+      CAMERA_LOCATION: ${CAMERA_LOCATION:-Unknown Location}
+      BUILDING_NAME: ${BUILDING_NAME:-Unknown Building}
+      REGION: ${REGION:-Unknown Region}
 
       # Publishes the camera's live feed to MediaMTX on the dashboard host.
       # Stream path is automatically /<CAMERA_ID>.
@@ -74,7 +82,6 @@ services:
       OVERLAY_STREAM_PORT: 8085
     extra_hosts:
       - "host.docker.internal:host-gateway"
-      - "dashboard.local:${DASHBOARD_IP:-10.61.176.70}"
     depends_on:
       - ai_agent
     restart: unless-stopped
@@ -89,12 +96,14 @@ services:
       CAMERA_TOPIC: ${CAMERA_TOPIC:-camera.frames}
       CLIPS_TOPIC: ${CLIPS_TOPIC:-camera.clips}
       EVENTS_TOPIC: ${EVENTS_TOPIC:-events.detected}
+      PUBLISH_RAW_MEDIA_TO_KAFKA: "true"
       NPU_HANDLER_URL: ${NPU_HANDLER_URL:-http://host.docker.internal:8084/infer/yoloe}
       CAMERA_OVERLAY_URL: ${CAMERA_OVERLAY_URL:-http://camera:8085/overlay}
       SERVICE_PORT: 8082
     extra_hosts:
       - "host.docker.internal:host-gateway"
-      - "dashboard.local:${DASHBOARD_IP:-10.61.176.70}"
+    volumes:
+      - /run/avahi-daemon:/run/avahi-daemon:ro
     restart: unless-stopped
 
   ai_agent:
@@ -124,7 +133,8 @@ services:
       AGENT_DOMAIN: ${AGENT_DOMAIN:-street}
     extra_hosts:
       - "host.docker.internal:host-gateway"
-      - "dashboard.local:${DASHBOARD_IP:-10.61.176.70}"
+    volumes:
+      - /run/avahi-daemon:/run/avahi-daemon:ro
     depends_on:
       - event_handler
     restart: unless-stopped

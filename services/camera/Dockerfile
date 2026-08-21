@@ -9,7 +9,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
     ffmpeg \
+    libnss-mdns \
     && rm -rf /var/lib/apt/lists/*
+
+# Ensure glibc sends .local lookups to nss-mdns/Avahi before normal DNS.
+RUN sed -i 's/^hosts:.*/hosts:          files mdns4_minimal [NOTFOUND=return] dns mdns4/' /etc/nsswitch.conf
 
 WORKDIR /app
 COPY requirements.txt .
