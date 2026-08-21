@@ -13,7 +13,7 @@ import numpy as np
 from kafka import KafkaConsumer, KafkaProducer
 
 from video_helper import decode_clip_frames, extract_clip_frames_b64, motion_centered_frames_b64
-from audio_helper import clip_has_audio, extract_clip_audio_f32
+from audio_helper import extract_clip_audio_f32
 from ppe_tracking import track_frames, track_violations
 import severity
 from action_fusion import get_fusion
@@ -37,6 +37,7 @@ NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_u
 NPU_VIDEOMAE_URL = os.environ.get("NPU_VIDEOMAE_URL", CONFIG.get("npu", "videomae_url"))
 NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_YAMNET_URL = os.environ.get("NPU_YAMNET_URL", CONFIG.get("npu", "yamnet_url"))
+NPU_WHISPER_URL = os.environ.get("NPU_WHISPER_URL", CONFIG.get("npu", "whisper_url"))
 NPU_INTERNVL_URL = os.environ.get("NPU_INTERNVL_URL", CONFIG.get("npu", "internvl_url"))
 DEFAULT_INTERNVL_PROMPT = "Describe what is happening in this image in one sentence."
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
@@ -148,7 +149,7 @@ def _similarity(hashes_a, hashes_b):
     return sum(1.0 - bin(a ^ b).count("1") / 64 for a, b in pairs) / len(pairs)
 
 
-def add_to_internal_buffer(data, kind="frame", unattended=False):
+def add_to_internal_buffer(data, kind="frame", unattended=False, has_audio=False):
     """Add data to the scored internal buffer (max BUFFER_QUEUE_MAXSIZE
     items). Score = unattended flag (0/1, from camera's unattended_keys) +
     novelty (1 - max similarity to whatever else is buffered, via
@@ -157,6 +158,9 @@ def add_to_internal_buffer(data, kind="frame", unattended=False):
     When full, the lowest-scoring item among {current occupants, incoming
     item} is the one that doesn't survive -- so a redundant new frame can
     itself be the one dropped, leaving the buffer unchanged.
+
+    `has_audio` (only meaningful for kind="clip") rides along so npu_worker
+    knows whether to bother calling YAMNet at all, per camera's report.
     """
     dhashes = _representative_dhashes(data, kind)
 
@@ -166,7 +170,7 @@ def add_to_internal_buffer(data, kind="frame", unattended=False):
         else:
             novelty = 1.0
         score = (1.0 if unattended else 0.0) + novelty
-        candidate = {"kind": kind, "data": data, "dhashes": dhashes, "score": score}
+        candidate = {"kind": kind, "data": data, "dhashes": dhashes, "score": score, "has_audio": has_audio}
 
         if len(_buffer_items) < BUFFER_QUEUE_MAXSIZE:
             _buffer_items.append(candidate)
@@ -190,15 +194,15 @@ def add_to_internal_buffer(data, kind="frame", unattended=False):
 
 
 def pop_best_buffered():
-    """Remove and return the highest-scoring (kind, data) item, or None if
-    the buffer is empty. See add_to_internal_buffer() for scoring.
+    """Remove and return the highest-scoring (kind, data, has_audio) item,
+    or None if the buffer is empty. See add_to_internal_buffer() for scoring.
     """
     with _buffer_lock:
         if not _buffer_items:
             return None
         best_idx = max(range(len(_buffer_items)), key=lambda i: _buffer_items[i]["score"])
         item = _buffer_items.pop(best_idx)
-    return item["kind"], item["data"]
+    return item["kind"], item["data"], item["has_audio"]
 
 
 def publish_to_kafka(producer, topic, value, key=None):
@@ -308,6 +312,10 @@ class Handler(BaseHTTPRequestHandler):
             # reviews /activity/stream has the key to reference when it
             # publishes an ignore/claimed verdict to OPERATOR_DECISIONS_TOPIC
             unattended_keys = payload.get("unattended_keys")
+            # present only on /clips -- camera already knows whether this
+            # clip has a muxed-in audio track (see save_clips/mux_test_clip_audio),
+            # so npu_worker trusts this instead of ffprobe'ing the clip itself.
+            has_audio = bool(payload.get("audio"))
             # ai_agent (now in front of event_handler) attaches its current
             # domain's yoloe classes / internvl prompt to every request --
             # see set_domain_config() and npu_worker()'s send_to_npu call.
@@ -315,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
             if domain_config:
                 set_domain_config(domain_config)
 
-            add_to_internal_buffer(data, kind=kind, unattended=bool(unattended_keys)) # kind = "clip" or "frame" depend on the route received from camera
+            add_to_internal_buffer(data, kind=kind, unattended=bool(unattended_keys), has_audio=has_audio) # kind = "clip" or "frame" depend on the route received from camera
             publish_activity(
                 "in", source="camera", kind=kind, bytes=len(data),
                 **({"unattended_keys": unattended_keys} if unattended_keys else {}),
@@ -451,25 +459,17 @@ def call_internvl(data, kind="frame"):
         return None
 
 
-def send_audio_to_npu(clip_bytes):
-    """Extract the clip's audio track and POST it to npu_handler's
-    /infer/yamnet route (a single batch inference over the whole ~5s clip,
-    not the live mic loop behind GET /audio/yamnet). Returns None if the
-    clip has no audio track, extraction fails, or the request fails.
+def _post_waveform_to_npu(url, waveform_bytes, engine):
+    """Shared POST for npu_handler's raw-waveform routes (/infer/yamnet,
+    /infer/whisper) -- both take {"audio_b64": ...} and return a JSON dict,
+    unlike the image/frame routes send_to_npu handles.
     """
-    if not clip_has_audio(clip_bytes):
-        return None
-
-    waveform_bytes = extract_clip_audio_f32(clip_bytes)
-    if waveform_bytes is None:
-        return None
-
     try:
         body = {"audio_b64": base64.b64encode(waveform_bytes).decode("ascii")}
         payload = json.dumps(body).encode("utf-8")
-        publish_activity("out", target="npu_handler", engine="yamnet", kind="clip", bytes=len(payload))
+        publish_activity("out", target="npu_handler", engine=engine, kind="clip", bytes=len(payload))
         request = urllib.request.Request(
-            NPU_YAMNET_URL,
+            url,
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -477,14 +477,43 @@ def send_audio_to_npu(clip_bytes):
         with urllib.request.urlopen(request, timeout=NPU_REQUEST_TIMEOUT) as response:
             result = json.loads(response.read())
             publish_activity(
-                "in", source="npu_handler", engine="yamnet", kind="clip",
+                "in", source="npu_handler", engine=engine, kind="clip",
                 mode=result.get("mode"), latency_ms=result.get("latency_ms"),
             )
             return result
     except Exception as exc:
-        publish_activity("in", source="npu_handler", engine="yamnet", kind="clip", error=str(exc))
-        print(f"[event_handler] Failed to send to NPU (yamnet): {exc}")
+        publish_activity("in", source="npu_handler", engine=engine, kind="clip", error=str(exc))
+        print(f"[event_handler] Failed to send to NPU ({engine}): {exc}")
         return None
+
+
+def send_audio_to_npu(clip_bytes):
+    """Extract the clip's audio track and POST it to npu_handler's
+    /infer/yamnet route (a single batch inference over the whole ~5s clip,
+    not the live mic loop behind GET /audio/yamnet). Only called when
+    camera's own "audio" flag on /clips said this clip has an audio track
+    (see do_POST) -- no ffprobe here, camera already knows (it's the one
+    that muxed the audio in, in TEST_MODE, or didn't). Returns (result,
+    waveform_bytes) so a call-site that gets call_whisper=True back can hand
+    the same already-extracted waveform to send_audio_to_whisper() without
+    re-running ffmpeg. Returns (None, None) if extraction fails or the
+    request fails.
+    """
+    waveform_bytes = extract_clip_audio_f32(clip_bytes)
+    if waveform_bytes is None:
+        return None, None
+
+    result = _post_waveform_to_npu(NPU_YAMNET_URL, waveform_bytes, "yamnet")
+    return result, waveform_bytes
+
+
+def send_audio_to_whisper(waveform_bytes):
+    """POST an already-extracted clip waveform to npu_handler's
+    /infer/whisper route for one-shot transcription -- called only when the
+    matching yamnet result came back call_whisper=True, so silent/no-speech
+    clips never pay for a Whisper call.
+    """
+    return _post_waveform_to_npu(NPU_WHISPER_URL, waveform_bytes, "whisper")
 
 
 def send_overlay_clip_to_camera(frames_b64, timeout=10):
@@ -527,15 +556,25 @@ def send_unattended_verdict_to_camera(key, verdict, timeout=5):
         print(f"[event_handler] Failed to send unattended verdict to camera: {exc}")
 
 
-def raise_severity_alerts(kind, videomae_result, xclip_result):
+def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=False):
     """Run severity.check_severity() over this clip's videomae+xclip results
     and publish anything at warning/alert level to ALERTS_TOPIC immediately
     -- independent of determine_event_type(), which only publishes
     videomae's *or* xclip's winning label to events.detected, so a
     severity-worthy label from the losing engine wouldn't otherwise surface.
+
+    `already_alerted`: True if raise_yamnet_alert already published an
+    alert-level entry for this same clip. Suppresses only this call's own
+    alert-level publish (a "warning"-level verdict still always publishes)
+    so one clip with both a P1 sound and an alert-worthy video verdict --
+    likely the same incident -- doesn't produce two alert-level Kafka
+    messages. Scoped to this one clip; the next clip is unaffected.
     """
     verdict = severity.check_severity(videomae_result, xclip_result)
     if verdict["level"] is None:
+        return
+    if verdict["level"] == "alert" and already_alerted:
+        print(f"[event_handler] severity alert suppressed (already alerted this clip via yamnet): videomae={verdict['videomae_label']} xclip={verdict['xclip_label']}")
         return
 
     print(
@@ -555,6 +594,49 @@ def raise_severity_alerts(kind, videomae_result, xclip_result):
         "xclip_label": verdict["xclip_label"],
     }
     publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
+
+
+def raise_yamnet_alert(kind, yamnet_result, whisper_result):
+    """Publish to ALERTS_TOPIC when this clip's yamnet_clip result flagged a
+    P1 (highest-priority) sound class -- e.g. a gunshot or scream -- same
+    immediate-publish reasoning as raise_severity_alerts/raise_ppe_warning:
+    determine_event_type() only surfaces yamnet's audio:<category> label
+    when videomae/xclip had no verdict at all, so a P1 sound alongside a
+    winning video label would otherwise never reach ALERTS_TOPIC.
+
+    Attaches whisper_result's transcript/classification when present (i.e.
+    yamnet also flagged call_whisper and Whisper ran), so an operator gets
+    the P1 sound alert with whatever speech was captured around it, in one
+    message.
+
+    Returns True if an alert-level entry was actually published, so the
+    caller can pass that along to raise_severity_alerts (as
+    `already_alerted`) to suppress a second alert-level publish for the
+    same clip; False if nothing was published.
+    """
+    if not yamnet_result or not yamnet_result.get("high_priority_detected"):
+        return False
+
+    detections = yamnet_result.get("detections") or []
+    print(f"[event_handler] severity alert: yamnet high-priority detections={[d.get('class_name') for d in detections]}")
+    publish_activity(
+        "out", target="alerts", kind=kind, level="alert", source="yamnet",
+        detections=detections,
+    )
+    alert_payload = {
+        "ts": time.time(),
+        "kind": kind,
+        "level": "alert",
+        "source": "yamnet",
+        "detections": detections,
+        "whisper": {
+            "status": whisper_result.get("status"),
+            "transcript": whisper_result.get("transcript"),
+            "classification": whisper_result.get("classification"),
+        } if whisper_result else None,
+    }
+    publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
+    return True
 
 
 # how long a PPE violation flagged at roughly the same spot stays suppressed
@@ -703,7 +785,7 @@ def npu_worker():
         if item is None:
             _shutdown_event.wait(0.1)
             continue
-        kind, data = item
+        kind, data, has_audio = item
 
         internvl_result = call_internvl(data, kind=kind)
         if internvl_result is not None:
@@ -736,12 +818,22 @@ def npu_worker():
                 print(f"[event_handler] xclip result: mode={xclip_result.get('mode')} "
                       f"label={xclip_result.get('outputs', {}).get('label')}")
 
-            yamnet_result = send_audio_to_npu(data)
+            yamnet_result, waveform_bytes = send_audio_to_npu(data) if has_audio else (None, None)
+            whisper_result = None
+            yamnet_alerted = False
             if yamnet_result is not None:
                 print(f"[event_handler] yamnet result: mode={yamnet_result.get('mode')} "
                       f"detections={[d.get('class_name') for d in yamnet_result.get('detections', [])]}")
 
-            raise_severity_alerts(kind, videomae_result, xclip_result)
+                if yamnet_result.get("call_whisper"):
+                    whisper_result = send_audio_to_whisper(waveform_bytes)
+                    if whisper_result is not None:
+                        print(f"[event_handler] whisper result: status={whisper_result.get('status')} "
+                              f"transcript={whisper_result.get('transcript')!r}")
+
+                yamnet_alerted = raise_yamnet_alert(kind, yamnet_result, whisper_result)
+
+            raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=yamnet_alerted)
 
             fusion_verdict = get_fusion().update(videomae_result, xclip_result)
             print(f"[event_handler] action_fusion: predicted={fusion_verdict['predicted_class']} "
@@ -787,6 +879,11 @@ def npu_worker():
                     "high_priority_detected": yamnet_result.get("high_priority_detected"),
                     "detections": yamnet_result.get("detections"),
                 } if yamnet_result else None,
+                "whisper": {
+                    "status": whisper_result.get("status"),
+                    "transcript": whisper_result.get("transcript"),
+                    "classification": whisper_result.get("classification"),
+                } if whisper_result else None,
             }
             publish_to_kafka(Handler.producer, EVENTS_TOPIC, json.dumps(event_payload).encode("utf-8"))
 

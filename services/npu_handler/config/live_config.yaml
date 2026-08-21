@@ -22,12 +22,14 @@ live_inference:
   hop_seconds: 0.48
 
   # Number of YAMNet window outputs averaged for one decision.
-  decision_window_count: 5
+  # 9 windows * 0.48s hop + 0.96s window = 4.80s per decision (~5s clip).
+  decision_window_count: 9
 
   # Number of new window inferences required before another decision.
   # example:
-  # 5 -> windows 1-5, then 6-10, then 11-15
-  # 1 -> rolling windows 1-5, then 2-6, then 3-7
+  # 9 -> windows 1-9, then 10-18, then 19-27 (no overlap, stride = count)
+  # 5 -> windows 1-9, then 6-14, then 11-19 (~50% overlap between decisions)
+  # 1 -> rolling windows 1-9, then 2-10, then 3-11
   decision_stride: 5
 
   # Number of classes shown for each decision.

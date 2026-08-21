@@ -441,6 +441,12 @@ def mux_test_clip_audio(video_path, duration_sec):
     -stream_loop -1 on the audio input so a window crossing the end of the
     source file just continues from its start -- mirrors how capture_image
     loops the video frames for the same simulated live feed.
+
+    Returns True if the clip now has a muxed-in audio track, False if muxing
+    failed (video_path is left as the video-only original) -- the caller
+    uses this to tell event_handler whether the clip it's about to receive
+    actually has audio, instead of event_handler having to probe the file
+    itself.
     """
     global _test_audio_cursor_sec
     start_sec = _test_audio_cursor_sec
@@ -463,18 +469,20 @@ def mux_test_clip_audio(video_path, duration_sec):
         )
         if result.returncode != 0:
             print(f"[camera] failed to mux test audio into clip: {result.stderr.decode(errors='replace')}")
-            return
+            return False
         os.replace(tmp_path, video_path)
+        return True
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"[camera] failed to mux test audio into clip: {exc}")
+        return False
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
 
 def save_clips(frames, prefix="clip", fps=None):
-    """Write a sequence of frames to disk as a single mp4 clip. Returns the
-    saved file path, or None if there are no frames to write.
+    """Write a sequence of frames to disk as a single mp4 clip. Returns
+    (path, has_audio), or (None, False) if there are no frames to write.
 
     `fps` should be the *actual* rate the frames were captured at (real
     elapsed wall-clock seconds / frame count), not the configured CLIP_FPS --
@@ -483,9 +491,14 @@ def save_clips(frames, prefix="clip", fps=None):
     container at CLIP_FPS made every saved clip play back in slow motion
     relative to how long the capture window really was. Falls back to
     CLIP_FPS only if the caller doesn't know the real rate.
+
+    `has_audio` is only ever True in TEST_MODE (a real CAMERA_DEVICE capture
+    has no mic, so cv2.VideoWriter's clip is always video-only) -- checked
+    here, once, right after muxing, so event_handler doesn't need to probe
+    the clip itself before deciding whether to call YAMNet.
     """
     if not frames:
-        return None
+        return None, False
     if not fps or fps <= 0:
         fps = CLIP_FPS
     date = time.strftime("%d_%m_%Y", time.localtime())
@@ -501,10 +514,11 @@ def save_clips(frames, prefix="clip", fps=None):
     finally:
         writer.release()
 
+    has_audio = False
     if TEST_MODE:
-        mux_test_clip_audio(path, len(frames) / fps)
+        has_audio = mux_test_clip_audio(path, len(frames) / fps)
 
-    return path
+    return path, has_audio
 
 
 def _encode_image_b64(image):
@@ -601,13 +615,17 @@ def receive_unattended_verdict(key, verdict):
         raise ValueError(f"unknown verdict {verdict!r}")
 
 
-def send_clip_to_event_handler(clip_path, timeout=CLIP_SUBMIT_TIMEOUT_SEC):
-    """POST a saved MP4 clip to the local event_handler service."""
+def send_clip_to_event_handler(clip_path, has_audio, timeout=CLIP_SUBMIT_TIMEOUT_SEC):
+    """POST a saved MP4 clip to the local event_handler service. `has_audio`
+    (decided once in save_clips, when the clip was written) rides along as
+    the "audio" flag so event_handler knows whether to call YAMNet on this
+    clip without re-probing the file itself.
+    """
     with open(clip_path, "rb") as f:
         clip_b64 = base64.b64encode(f.read()).decode("ascii")
     return _post_json(
         EVENT_HANDLER_CLIPS_URL,
-        {"clip_b64": clip_b64, "camera_id": CAMERA_ID},
+        {"clip_b64": clip_b64, "camera_id": CAMERA_ID, "audio": has_audio},
         timeout=timeout,
     )
 
@@ -874,11 +892,11 @@ def capture_loop(cap):
 
             elapsed = time.time() - clip_start
             actual_fps = len(frames) / elapsed if elapsed > 0 else CLIP_FPS
-            path = save_clips(frames, prefix="clip", fps=actual_fps)
+            path, has_audio = save_clips(frames, prefix="clip", fps=actual_fps)
             event_id = f"{CAMERA_ID}-{int(time.time() * 1000)}"
             recorded_at = datetime.now(timezone.utc).isoformat()
 
-            send_clip_to_event_handler(path)
+            send_clip_to_event_handler(path, has_audio)
             try:
                 upload_result = upload_clip_to_dashboard(
                     path,

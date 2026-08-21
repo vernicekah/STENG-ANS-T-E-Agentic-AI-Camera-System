@@ -1299,6 +1299,7 @@ class WhisperEngine(LiveAudioBackend):
         warmup_duration_s: float = 1.0,
         classifier: DistilBertTextClassifier | None = None,
         alert_threshold: float = 0.80,
+        npu_release_delay_s: float = 2.0,
     ) -> None:
         self.model_path = Path(model_path)
         self.config_path = Path(config_path)
@@ -1312,6 +1313,7 @@ class WhisperEngine(LiveAudioBackend):
         # which case segments are returned without a "classification" field.
         self.classifier = classifier
         self.alert_threshold = alert_threshold
+        self.npu_release_delay_s = npu_release_delay_s
 
         self.pipeline = None
         self.generate_kwargs: dict[str, str] = {}
@@ -1440,6 +1442,40 @@ class WhisperEngine(LiveAudioBackend):
             raise RuntimeError("Whisper returned an unexpected result format.")
         return str(result.get("text", "")).strip()
 
+    def transcribe_clip_audio(self, waveform: np.ndarray) -> dict:
+        """One-shot transcription for a whole clip's audio (e.g. the ~5s
+        pulled out of a camera clip after YAMNet's yamnet_clip result came
+        back call_whisper=True) -- the clip-path equivalent of
+        _run_live_loop's VAD-segmented transcription, but for a single
+        already-bounded buffer instead of an open-ended mic stream, so no
+        pre/post-roll or segmenting is needed here.
+        """
+        if not self.is_loaded:
+            return {"status": "error", "mode": "whisper_clip", "message": "Whisper model not loaded"}
+
+        level = audio_level(waveform)
+        if level < self.minimum_audio_level:
+            return {"status": "skipped_silence", "mode": "whisper_clip", "transcript": ""}
+
+        started = time.perf_counter()
+        try:
+            transcript = self._transcribe(waveform)
+        except Exception as exc:
+            return {"status": "error", "mode": "whisper_clip", "message": str(exc), "transcript": ""}
+        inference_ms = (time.perf_counter() - started) * 1000
+
+        result = {
+            "status": "success",
+            "mode": "whisper_clip",
+            "transcript": transcript,
+            "audio_level": level,
+            "inference_ms": inference_ms,
+        }
+        if transcript and self.classifier is not None:
+            time.sleep(self.npu_release_delay_s)
+            result["classification"] = self._classify(transcript)
+        return result
+
     def _run_live_loop(self) -> None:
         if self.audio_settings is None:
             return
@@ -1524,6 +1560,7 @@ class WhisperEngine(LiveAudioBackend):
                 print(f"[npu_handler] Whisper transcript: {transcript}")
 
                 if transcript and self.classifier is not None:
+                    time.sleep(self.npu_release_delay_s)
                     result["classification"] = self._classify(transcript)
             except Exception as exc:
                 result = {**base_result, "status": "error", "message": str(exc), "transcript": ""}
@@ -1886,9 +1923,45 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _handle_whisper_clip(self):
+        """POST /infer/whisper {"audio_b64": "<mono f32le PCM @ 16kHz>"}
+
+        Clip-path counterpart to /infer/yamnet: called by event_handler only
+        after that yamnet_clip result comes back call_whisper=True, so this
+        is a single one-shot transcription of an already-bounded buffer, not
+        the live loop's VAD segmenting.
+        """
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            payload = json.loads(self.rfile.read(length))
+            waveform = np.frombuffer(base64.b64decode(payload["audio_b64"]), dtype=np.float32)
+
+            start = time.time()
+            result = whisper_engine.transcribe_clip_audio(waveform)
+            latency_ms = (time.time() - start) * 1000
+
+            response = {**result, "latency_ms": latency_ms}
+            status_code = 200 if result.get("status") in ("success", "skipped_silence") else 400
+            set_status("running", last_infer_at=time.time(), latency_ms=latency_ms)
+        except Exception as exc:
+            set_status("degraded", reason=str(exc))
+            response = {"status": "error", "message": str(exc)}
+            status_code = 400
+
+        body = json.dumps(response).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         if self.path == "/models/yoloe":
             self._handle_yoloe_upload()
+            return
+
+        if self.path == "/infer/whisper":
+            self._handle_whisper_clip()
             return
 
         if self.path == "/infer/yamnet":
