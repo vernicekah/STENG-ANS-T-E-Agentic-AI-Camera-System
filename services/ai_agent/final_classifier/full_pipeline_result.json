@@ -1,0 +1,116 @@
+{
+  "normalized_evidence": {
+    "visual": {
+      "caption": "Two people are standing beside a parked vehicle.",
+      "source": "internvl3"
+    },
+    "objects": [
+      {
+        "label": "person",
+        "confidence": 0.95,
+        "source": "yoloe"
+      },
+      {
+        "label": "car",
+        "confidence": 0.92,
+        "source": "yoloe"
+      },
+      {
+        "label": "handgun",
+        "confidence": 0.82,
+        "source": "dino_yolo_fusion"
+      }
+    ],
+    "actions": [
+      {
+        "label": "fighting",
+        "confidence": 0.84,
+        "source": "xclip"
+      },
+      {
+        "label": "punching",
+        "confidence": 0.79,
+        "source": "videomae"
+      }
+    ],
+    "audio": [
+      {
+        "label": "gunshot",
+        "confidence": 0.88,
+        "source": "yamnet"
+      }
+    ],
+    "speech": {
+      "transcript": "Get away from me.",
+      "transcript_source": "whisper",
+      "semantic_tags": [
+        {
+          "label": "threatening speech",
+          "confidence": 0.81,
+          "source": "distilbert"
+        }
+      ]
+    }
+  },
+  "classifier_evidence_text": "[VISUAL]\nTwo people are standing beside a parked vehicle.\n\n[OBJECTS]\nyoloe: person (0.950)\nyoloe: car (0.920)\ndino_yolo_fusion: handgun (0.820)\n\n[ACTIONS]\nxclip: fighting (0.840)\nvideomae: punching (0.790)\n\n[AUDIO]\nyamnet: gunshot (0.880)\n\n[SPEECH]\nGet away from me.\n\n[SPEECH SEMANTICS]\ndistilbert: threatening speech (0.810)",
+  "classification": {
+    "primary_event": "fighting",
+    "decision": "alert",
+    "reason": "'fighting' reached the danger threshold (0.998 >= 0.500).",
+    "dangerous_events": [
+      {
+        "event_type": "fighting",
+        "score": 0.9984609484672546
+      },
+      {
+        "event_type": "assault",
+        "score": 0.9907491207122803
+      },
+      {
+        "event_type": "shooting",
+        "score": 0.9893133640289307
+      },
+      {
+        "event_type": "vehicle accident",
+        "score": 0.9876019954681396
+      },
+      {
+        "event_type": "abuse",
+        "score": 0.9571559429168701
+      }
+    ],
+    "event_scores": {
+      "fighting": 0.9984609484672546,
+      "assault": 0.9907491207122803,
+      "shooting": 0.9893133640289307,
+      "vehicle accident": 0.9876019954681396,
+      "abuse": 0.9571559429168701,
+      "normal activity": 0.0954522043466568,
+      "explosion": 0.017157113179564476,
+      "arson": 0.002264122013002634
+    },
+    "normal_score": 0.0954522043466568,
+    "max_danger_score": 0.9984609484672546,
+    "thresholds": {
+      "danger_alert": 0.5,
+      "normal_suppress": 0.9,
+      "suppress_danger_ceiling": 0.3
+    },
+    "model": "typeform/distilbert-base-uncased-mnli",
+    "multi_label": true
+  },
+  "final_event_description": "Primary event type: fighting\nAlert decision: ALERT\nDangerous event matches: fighting (0.998), assault (0.991), shooting (0.989), vehicle accident (0.988), abuse (0.957)\nReason: 'fighting' reached the danger threshold (0.998 >= 0.500).",
+  "final_caption": "Two people are standing beside a parked vehicle. Detected objects in the scene include person, car, and handgun. Detected actions include fighting and punching. The detected audio event is gunshot. The captured speech transcript is: \"Get away from me.\" The speech is semantically classified as threatening speech.",
+  "splicer_method": "rule_based",
+  "operator_action": {
+    "decision": "alert",
+    "operator_visible": true,
+    "primary_event": "fighting",
+    "caption": "Two people are standing beside a parked vehicle. Detected objects in the scene include person, car, and handgun. Detected actions include fighting and punching. The detected audio event is gunshot. The captured speech transcript is: \"Get away from me.\" The speech is semantically classified as threatening speech."
+  },
+  "timing_seconds": {
+    "classifier": 0.315660755000863,
+    "splicer": 3.0297000193968415e-05,
+    "total": 1.1641295980007271
+  }
+}

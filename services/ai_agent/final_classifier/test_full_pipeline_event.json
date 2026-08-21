@@ -1,0 +1,62 @@
+{
+  "internvl3": {
+    "outputs": {
+      "text": "<description>Two people are standing beside a parked vehicle.</description>"
+    }
+  },
+  "yoloe": {
+    "detections": [
+      {
+        "class": "person",
+        "score": 0.95
+      },
+      {
+        "class": "car",
+        "score": 0.92
+      }
+    ]
+  },
+  "dino_yolo_fusion": {
+    "detections": [
+      {
+        "label": "handgun",
+        "confidence": 0.82
+      }
+    ]
+  },
+  "xclip": {
+    "predictions": [
+      {
+        "label": "fighting",
+        "score": 0.84
+      }
+    ]
+  },
+  "videomae": {
+    "predictions": [
+      {
+        "label": "punching",
+        "score": 0.79
+      }
+    ]
+  },
+  "yamnet": {
+    "predictions": [
+      {
+        "label": "gunshot",
+        "score": 0.88
+      }
+    ]
+  },
+  "whisper": {
+    "text": "Get away from me."
+  },
+  "distilbert": {
+    "predictions": [
+      {
+        "label": "threatening speech",
+        "score": 0.81
+      }
+    ]
+  }
+}

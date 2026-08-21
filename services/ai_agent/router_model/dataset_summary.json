@@ -1,0 +1,43 @@
+{
+  "internvl_csv": "C:\\Users\\sanke\\Downloads\\python_dataset_xclip\\vlm_outputs.csv",
+  "labels_csv": "C:\\Users\\sanke\\Downloads\\python_dataset_xclip\\combined_model_usefulness.csv",
+  "embedding_dir": "C:\\Users\\sanke\\Downloads\\python_dataset_xclip\\embeddings",
+  "backend": "lightgbm",
+  "pooling": "mean",
+  "strict_embedding_shape": true,
+  "expected_embedding_shape": [
+    1,
+    256,
+    2560
+  ],
+  "final_feature_dimension": 2560,
+  "inference_feature_source": "InternVL3 embeddings only",
+  "inference_embedding_dimension": 2560,
+  "inference_pooling": "mean",
+  "router_outputs": [
+    "yoloe_useful",
+    "xclip_useful",
+    "dino_yolo_useful"
+  ],
+  "threshold_policy": "Per-target thresholds selected from grouped out-of-fold probabilities using f2",
+  "targets": [
+    "yoloe_useful",
+    "xclip_useful",
+    "dino_yolo_useful"
+  ],
+  "samples": 3826,
+  "train_cv_samples": 3335,
+  "test_samples": 491,
+  "unique_source_groups": 140,
+  "cv_folds": 5,
+  "search_iterations_per_target": 50,
+  "search_scoring": "average_precision",
+  "threshold_metric": "f2",
+  "test_size": 0.15,
+  "random_state": 42,
+  "target_positive_counts": {
+    "yoloe_useful": 202,
+    "xclip_useful": 958,
+    "dino_yolo_useful": 119
+  }
+}

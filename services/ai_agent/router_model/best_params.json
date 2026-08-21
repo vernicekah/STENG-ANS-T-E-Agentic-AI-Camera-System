@@ -1,0 +1,35 @@
+{
+  "yoloe_useful": {
+    "colsample_bytree": 0.9605752094232489,
+    "learning_rate": 0.031884795368666584,
+    "max_depth": 6,
+    "min_child_samples": 69,
+    "n_estimators": 265,
+    "num_leaves": 27,
+    "reg_alpha": 0.0007890149076939113,
+    "reg_lambda": 0.0021997548527799998,
+    "subsample": 0.8198479559967105
+  },
+  "xclip_useful": {
+    "colsample_bytree": 0.8597264190427263,
+    "learning_rate": 0.013311146807396378,
+    "max_depth": 5,
+    "min_child_samples": 41,
+    "n_estimators": 374,
+    "num_leaves": 58,
+    "reg_alpha": 0.19672689545743763,
+    "reg_lambda": 0.011706516286466373,
+    "subsample": 0.6922632596805256
+  },
+  "dino_yolo_useful": {
+    "colsample_bytree": 0.522945306076247,
+    "learning_rate": 0.011062818224982772,
+    "max_depth": 6,
+    "min_child_samples": 17,
+    "n_estimators": 321,
+    "num_leaves": 32,
+    "reg_alpha": 0.6665832486359309,
+    "reg_lambda": 7.2922297805749015,
+    "subsample": 0.9842681025643062
+  }
+}

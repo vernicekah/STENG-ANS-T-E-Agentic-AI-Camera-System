@@ -1,0 +1,28 @@
+{
+  "backend": "lightgbm",
+  "feature_source": "InternVL3 embeddings only",
+  "expected_embedding_shape": [
+    1,
+    256,
+    2560
+  ],
+  "pooling": "mean",
+  "feature_dimension": 2560,
+  "targets": [
+    "yoloe_useful",
+    "xclip_useful",
+    "dino_yolo_useful"
+  ],
+  "thresholds": {
+    "yoloe_useful": 0.03,
+    "xclip_useful": 0.13,
+    "dino_yolo_useful": 0.08
+  },
+  "threshold_metric": "f2",
+  "model_files": {
+    "yoloe_useful": "models/yoloe_useful.joblib",
+    "xclip_useful": "models/xclip_useful.joblib",
+    "dino_yolo_useful": "models/dino_yolo_useful.joblib"
+  },
+  "routing_policy": "Predict each target independently from InternVL3 embeddings and call each specialist whose probability meets its target-specific OOF-selected threshold."
+}

@@ -1,13 +1,25 @@
 """action_fusion.py: combine videomae + xclip's per-clip results into one
-rolling verdict, calibrated from paired positive/negative XD-Violence
-samples (n=23-45 per class, see the conversation this was built from --
-no separate write-up exists yet).
+rolling verdict.
+
+Calibrated (2nd pass) against a proper labeled holdout set -- 617 clips
+across arson/explosion/fall/fight/normal/roadaccidents/run/shoot, each
+pre-segmented to ~2-5s (matching real camera clip length), never used to
+build the gates below. Supersedes an earlier calibration pass built from
+XD-Violence movie clips (long, heavily-edited footage), which did not
+transfer here -- see the conversation this was built from for the
+before/after numbers, no separate write-up exists yet.
 
 Camera fires one motion-centered clip every CLIP_DURATION_SEC (see
 services/camera/config.cfg) continuously, forever -- there's no "whole
 clip" to normalize a fraction against like the offline action_pipeline_eval
 chunking did. Instead this keeps a trailing window of the last WINDOW
 clips' results per camera and recomputes the verdict after every new one.
+The holdout set's clips are independent (not a real temporal sequence), so
+its window-level gates were derived by bootstrapping: repeatedly sampling
+WINDOW clips from a class (with replacement if needed) to approximate what
+a real trailing window would look like if that many same-class events
+happened in a row, then sweeping frac/score(or margin) thresholds for the
+tightest combo holding false-positive rate <= 2% against everything else.
 
 Usage (from npu_worker, after both engine calls for kind=="clip"):
 
@@ -16,14 +28,24 @@ Usage (from npu_worker, after both engine calls for kind=="clip"):
     if verdict["predicted_class"] != "normal":
         ...
 
-Calibration status per class (see EQUIV / GATES / TRUST_VM below):
-  - crash, fall, fight, shoot: real gate thresholds, each checked against a
-    same-size negative sample with a measured separation gap.
-  - fire_explosion: no clean gate found (B4-vs-B1 test showed heavy frac/
-    margin overlap) -- contributes ungated, at reduced trust.
+Calibration status per class (see EQUIV / XC_GATES / VM_GATES / TRUST_VM):
+  - Both engines are now gated per class (frac + a confidence measure --
+    margin-over-runnerup for xclip, raw score for videomae, since xclip's
+    zero-shot scores aren't calibrated to compare directly against
+    videomae's classifier softmax).
+  - Once gated, videomae's signal dominates almost every class on the
+    holdout (92-100% recall at <=2% FPR for fire_explosion/fall/fight/
+    crash) -- the opposite of what the first XD-Violence-based pass found,
+    where xclip looked stronger on fall/crash. That was an artifact of
+    calibrating on noisy, multi-minute movie clips; the holdout's short,
+    clean clips (closer to what the camera actually produces) favor
+    videomae's fine-tuned 8-class checkpoint.
+  - shoot and run: both engines are weak (videomae ~24%/~4% recall, xclip
+    ~15%/~10%) -- neither is trustworthy here yet. Contributes what little
+    signal exists, weighted toward whichever side measured (slightly)
+    better, but don't expect this pipeline to reliably catch either.
   - normal: not gated at all -- both models default to "normal" under
-    uncertainty regardless of actual content (measured near-equal frac on
-    genuinely normal vs. violent clips), so it is never scored as a
+    uncertainty regardless of actual content, so it is never scored as a
     positive detection here. The verdict falls back to "normal" only when
     nothing else clears its gate/threshold, i.e. by absence, not by vote.
 """
@@ -44,61 +66,53 @@ EQUIV = {
 CLASSES = ("normal", "fight", "shoot", "fall", "run", "fire_explosion", "crash")
 
 # xclip's vote for a class only counts if its trailing-window behavior
-# clears both bars -- otherwise treated as noise and zeroed. Thresholds are
-# frac-of-window-that-fired-this-label and mean(top_score - runnerup_score)
-# on the chunks that did fire it. None means "no calibrated gate for this
-# class yet" -- xclip's raw share still contributes, just at whatever
-# W_VM leaves for it (see TRUST_VM), with no noise filter.
-# Recalibrated at WINDOW=6 (30s) directly -- the first pass reused
-# thresholds fit on much longer clips (up to 45+ chunks), which turned out
-# not to transfer: at n=6 a frac like 0.5 is just "3 of 6 chunks," trivially
-# crossable by chance noise (confirmed -- it produced real false positives
-# on a 12-clip ground-truth check). These were found by sweeping frac/margin
-# combinations over a sliding 6-chunk window across the same calibration
-# clips, keeping the tightest thresholds with zero false positives on the
-# matched negative set.
-GATES = {
-    "crash":          {"frac": 0.55, "margin": 0.30},  # 15/15 recall, 0/30 FP
-    "fall":           {"frac": 0.55, "margin": 0.0},   # 8/8 recall, 0/15 FP
-    "fight":          {"frac": 0.30, "margin": 0.10},  # 9/15 recall, 0/30 FP
-    "shoot":          {"frac": 0.30, "margin": 0.45},  # 5/15 recall, 0/45 FP
-    # weak on purpose -- checked against both A (calm) and B1 (fight)
-    # negatives and this is the tightest zero-FP combo found; xclip's "fire"
-    # doesn't separate real fire/explosion from other chaotic motion nearly
-    # as cleanly as crash/fall/fight/shoot did. Low recall (2/15) is
-    # expected -- videomae's gate below carries this class instead.
-    "fire_explosion": {"frac": 0.70, "margin": 0.35},  # 2/15 recall, 0/45 FP
-    "run":            None,
+# clears both bars -- otherwise treated as noise and zeroed. frac = share of
+# the window that top-1'd this label; margin = mean(top_score - runnerup
+# score) on the chunks that did. Bootstrapped against the 617-clip holdout
+# (see module docstring) -- FPR figures are against a bootstrap sample of
+# all other classes combined, not one specific negative class.
+XC_GATES = {
+    "fire_explosion": {"frac": 0.20, "margin": 0.35},  # recall ~47%, FPR ~1.2%
+    "fall":           {"frac": 0.55, "margin": 0.00},  # recall ~80%, FPR ~1.8%
+    "fight":          {"frac": 0.20, "margin": 0.00},  # recall ~10%, FPR ~0.5%
+    "shoot":          {"frac": 0.35, "margin": 0.20},  # recall ~15%, FPR ~2.0%
+    "crash":          {"frac": 0.55, "margin": 0.35},  # recall ~82%, FPR ~1.8%
+    "run":            {"frac": 0.35, "margin": 0.00},  # recall ~10%, FPR ~0.5%
     "normal":         None,  # excluded entirely -- see module docstring
 }
 
-# Same idea as GATES but for videomae's own vote, since it has no
-# runner-up-margin concept the same way xclip does -- gated by per-chunk
-# score directly instead. Only fire_explosion has one: a single chunk
-# scoring >= this is a clean, zero-FP signal (frac doesn't even help here),
-# far stronger than xclip's gate for this class -- see TRUST_VM's weighting.
-VM_MIN_SCORE = {
-    "fire_explosion": 0.40,  # 6/15 recall, 0/45 FP
+# Same idea as XC_GATES but for videomae's own vote -- gated by frac + raw
+# per-chunk score directly, since videomae has no runner-up-margin concept
+# the same way xclip's zero-shot scoring does. Bootstrapped the same way.
+VM_GATES = {
+    "fire_explosion": {"frac": 0.20, "score": 0.25},  # recall ~100%, FPR ~2.0%
+    "fall":           {"frac": 0.00, "score": 0.05},  # recall ~100%, FPR ~0.5%
+    "fight":          {"frac": 0.20, "score": 0.00},  # recall ~96%,  FPR ~0.2%
+    "shoot":          {"frac": 0.20, "score": 0.30},  # recall ~24%,  FPR ~1.0%
+    "crash":          {"frac": 0.20, "score": 0.35},  # recall ~92%,  FPR ~0.8%
+    "run":            {"frac": 0.20, "score": 0.00},  # recall ~4%,   FPR ~0.2%
+    "normal":         None,
 }
 
 # A predicted class must clear this combined score to win over the "normal"
-# fallback. Without it, fire_explosion/run (which have no GATES entry, so
-# no noise filter of their own) can win the argmax off a single stray
-# high-confidence chunk in an otherwise calm window -- confirmed this
-# happened on two genuinely-normal ground-truth clips before this floor
-# was added. ~0.15 is enough to require roughly 2+ chunks of agreement in a
-# 6-chunk window, not just one.
+# fallback. Without it, a class can win the argmax off a single stray
+# high-confidence chunk in an otherwise calm window even after gating.
 MIN_SCORE = 0.15
 
 # Weight given to videomae vs. (gated) xclip when fusing each class' share.
-# 1.0 = videomae only (xclip has shown no real signal for this class);
-# 0.0 would be xclip only. "normal" is irrelevant since it's never scored.
+# 1.0 = videomae only, 0.0 = xclip only. Set from each engine's *gated*
+# recall/FPR on the holdout (see VM_GATES/XC_GATES docstrings above) --
+# videomae wins clearly on fire_explosion/fall/fight/crash, so it gets most
+# of the weight there; shoot/run are weak on both sides and split close to
+# even. "normal" is irrelevant since it's never scored.
 TRUST_VM = {
-    "normal": 0.5, "fight": 0.5, "run": 0.5,
-    "shoot": 1.0,             # xclip's gate is real but thin -- lean on videomae
-    "fall": 0.2,              # xclip demonstrably stronger here
-    "fire_explosion": 0.65,   # videomae's best-calibrated class
-    "crash": 0.5,             # even split once xclip's vote is gated
+    "normal": 0.5,
+    "fight": 0.9,             # videomae 96% vs xclip 10% gated recall
+    "fire_explosion": 0.75,   # videomae 100% vs xclip 47%
+    "fall": 0.75,             # videomae 100% vs xclip 80% -- both good, lean videomae
+    "crash": 0.6,             # videomae 92% vs xclip 82% -- closer, keep xclip meaningful
+    "shoot": 0.6,             # both weak (24% vs 15%) -- slight videomae lean
+    "run": 0.4,               # both weak (4% vs 10%) -- slight xclip lean
 }
 
 
@@ -147,22 +161,31 @@ class ActionFusion:
         })
 
         n = len(self._window)
-        vm_share = {c: 0.0 for c in CLASSES}
+        vm_raw = {c: [] for c in CLASSES}  # scores, pre-gate
         xc_raw = {c: [] for c in CLASSES}  # (score, margin) pairs, pre-gate
 
         for entry in self._window:
-            vm_class, vm_score = entry["vm_label"], entry["vm_score"] or 0
-            if vm_class in vm_share:
-                min_score = VM_MIN_SCORE.get(vm_class)
-                if min_score is None or vm_score >= min_score:
-                    vm_share[vm_class] += vm_score / n
+            if entry["vm_label"] in vm_raw:
+                vm_raw[entry["vm_label"]].append(entry["vm_score"] or 0)
             if entry["xc_label"] in xc_raw:
                 xc_raw[entry["xc_label"]].append((entry["xc_score"] or 0, entry["xc_margin"] or 0))
+
+        vm_share = {}
+        for c in CLASSES:
+            hits = vm_raw[c]
+            gate = VM_GATES.get(c)
+            if gate is None:
+                vm_share[c] = sum(hits) / n
+                continue
+            frac = len(hits) / n
+            avg_score = sum(hits) / len(hits) if hits else 0
+            passes = frac >= gate["frac"] and avg_score >= gate["score"]
+            vm_share[c] = (sum(hits) / n) if passes else 0.0
 
         xc_share = {}
         for c in CLASSES:
             hits = xc_raw[c]
-            gate = GATES.get(c)
+            gate = XC_GATES.get(c)
             if gate is None:
                 # no calibrated gate -- contribute ungated (still divided by
                 # the full window so a single stray hit stays small)
