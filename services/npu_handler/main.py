@@ -1146,6 +1146,7 @@ class WhisperEngine(LiveAudioBackend):
         warmup_duration_s: float = 1.0,
         classifier: DistilBertTextClassifier | None = None,
         alert_threshold: float = 0.80,
+        npu_release_delay_s: float = 2.0,
     ) -> None:
         self.model_path = Path(model_path)
         self.config_path = Path(config_path)
@@ -1159,6 +1160,7 @@ class WhisperEngine(LiveAudioBackend):
         # which case segments are returned without a "classification" field.
         self.classifier = classifier
         self.alert_threshold = alert_threshold
+        self.npu_release_delay_s = npu_release_delay_s
 
         self.pipeline = None
         self.generate_kwargs: dict[str, str] = {}
@@ -1373,6 +1375,7 @@ class WhisperEngine(LiveAudioBackend):
                 print(f"[npu_handler] Whisper transcript: {transcript}")
 
                 if transcript and self.classifier is not None:
+                    time.sleep(self.npu_release_delay_s)
                     result["classification"] = self._classify(transcript)
             except Exception as exc:
                 result = {**base_result, "status": "error", "message": str(exc), "transcript": ""}
