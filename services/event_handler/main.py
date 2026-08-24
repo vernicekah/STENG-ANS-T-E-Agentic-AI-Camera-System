@@ -29,6 +29,10 @@ ALERTS_TOPIC = os.environ.get("ALERTS_TOPIC", CONFIG.get("kafka", "alerts_topic"
 OPERATOR_DECISIONS_TOPIC = os.environ.get(
     "OPERATOR_DECISIONS_TOPIC", CONFIG.get("kafka", "operator_decisions_topic")
 )
+# lets an operator flip the internal buffer's strategy live (see
+# set_buffer_mode()/get_buffer_mode() and buffer_mode_worker() below) without
+# restarting event_handler.
+BUFFER_MODE_TOPIC = os.environ.get("BUFFER_MODE_TOPIC", CONFIG.get("kafka", "buffer_mode_topic"))
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", CONFIG.get("kafka", "bootstrap_servers"))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", CONFIG.get("server", "service_port")))
 NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_url"))
@@ -80,6 +84,27 @@ KAFKA_OUTBOX_MAX_RECORDS = max(1, int(os.environ.get("KAFKA_OUTBOX_MAX_RECORDS",
 
 _buffer_lock = threading.Lock()
 _buffer_items = []  # list of {"kind", "data", "metadata", "dhashes", "score"}
+
+# Buffering strategy, switchable at runtime via set_buffer_mode() (e.g. from a
+# future admin hook) rather than fixed at startup like the other BUFFER_*
+# settings above -- "scored" is add_to_internal_buffer()'s existing
+# novelty/unattended ranking; "single" drops all of that and just keeps the
+# most recent item (capacity 1, always overwrite, no hashing).
+_buffer_mode_lock = threading.Lock()
+_buffer_mode = "scored"
+
+
+def set_buffer_mode(mode: str):
+    if mode not in ("scored", "single"):
+        raise ValueError(f"unknown buffer mode: {mode!r}")
+    with _buffer_mode_lock:
+        global _buffer_mode
+        _buffer_mode = mode
+
+
+def get_buffer_mode() -> str:
+    with _buffer_mode_lock:
+        return _buffer_mode
 
 # Latest domain config handed down by ai_agent (now the front of the
 # pipeline -- see /frames, /clips) on every request: which yoloe classes and
@@ -160,14 +185,18 @@ def _similarity(hashes_a, hashes_b):
 
 
 def add_to_internal_buffer(data, kind="frame", unattended=False, metadata=None, has_audio=False):
-    """Add data to the scored internal buffer (max BUFFER_QUEUE_MAXSIZE
-    items). Score = unattended flag (0/1, from camera's unattended_keys) +
-    novelty (1 - max similarity to whatever else is buffered, via
-    _representative_dhashes; 1.0 if the buffer is empty or hashing failed).
+    """Add data to the internal buffer, per the current buffer mode (see
+    set_buffer_mode()/get_buffer_mode()):
 
-    When full, the lowest-scoring item among {current occupants, incoming
-    item} is the one that doesn't survive -- so a redundant new frame can
-    itself be the one dropped, leaving the buffer unchanged.
+    - "scored" (default): max BUFFER_QUEUE_MAXSIZE items, ranked by score =
+      unattended flag (0/1, from camera's unattended_keys) + novelty (1 - max
+      similarity to whatever else is buffered, via _representative_dhashes;
+      1.0 if the buffer is empty or hashing failed). When full, the
+      lowest-scoring item among {current occupants, incoming item} is the one
+      that doesn't survive -- so a redundant new frame can itself be the one
+      dropped, leaving the buffer unchanged.
+    - "single": capacity 1, no scoring/hashing -- the incoming item always
+      replaces whatever's buffered.
 
     `has_audio` (only meaningful for kind="clip") rides along so npu_worker
     knows whether to bother calling YAMNet at all, per camera's report.
@@ -177,6 +206,26 @@ def add_to_internal_buffer(data, kind="frame", unattended=False, metadata=None, 
     /frames or /clips request, so npu_worker can stamp them onto
     events.detected once inference finishes.
     """
+    if get_buffer_mode() == "single":
+        candidate = {
+            "kind": kind,
+            "data": data,
+            "metadata": dict(metadata or {}),
+            "dhashes": None,
+            "score": 0.0,
+            "has_audio": has_audio,
+        }
+        with _buffer_lock:
+            dropped = _buffer_items[0] if _buffer_items else None
+            _buffer_items[:] = [candidate]
+        if dropped is not None:
+            print(f"[event_handler] buffer mode=single, replaced buffered {dropped['kind']} with incoming {kind}")
+            publish_activity(
+                "in", source="camera", kind=kind, dropped=dropped["kind"],
+                dropped_reason="buffered", buffer_full=True,
+            )
+        return
+
     dhashes = _representative_dhashes(data, kind)
 
     with _buffer_lock:
@@ -1336,6 +1385,47 @@ def operator_decisions_worker():
         consumer.close()
 
 
+def buffer_mode_worker():
+    """Consume BUFFER_MODE_TOPIC to switch the internal buffer's strategy
+    live -- see set_buffer_mode()/get_buffer_mode() -- without restarting
+    event_handler. Same connect-with-backoff shape as
+    operator_decisions_worker.
+
+    Each message is expected to be JSON: {"mode": "scored" | "single"}.
+    """
+    backoff = 5
+    consumer = None
+    while not _shutdown_event.is_set():
+        try:
+            if consumer is None:
+                consumer = KafkaConsumer(
+                    BUFFER_MODE_TOPIC,
+                    bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                    auto_offset_reset="latest",
+                    group_id="event_handler",
+                    consumer_timeout_ms=1000,  # so the loop can re-check _shutdown_event
+                )
+                print(f"[event_handler] consuming buffer mode switches from '{BUFFER_MODE_TOPIC}'")
+            for message in consumer:
+                try:
+                    mode = json.loads(message.value)["mode"]
+                    set_buffer_mode(mode)
+                except (KeyError, ValueError, TypeError) as exc:
+                    print(f"[event_handler] malformed buffer mode message, dropping: {exc}")
+                    continue
+                print(f"[event_handler] buffer mode switched to '{mode}'")
+                if _shutdown_event.is_set():
+                    break
+            backoff = 5  # consumer loop exited cleanly (just the 1s poll timeout) -- reset backoff
+        except Exception as exc:
+            print(f"[event_handler] buffer mode consumer error ({exc}), reconnecting in {backoff}s")
+            consumer = None
+            _shutdown_event.wait(backoff)
+            backoff = min(backoff * 2, 60)
+    if consumer is not None:
+        consumer.close()
+
+
 def main():
     set_status("running")
 
@@ -1347,6 +1437,8 @@ def main():
 
     decisions_worker = threading.Thread(target=operator_decisions_worker, daemon=True)
     decisions_worker.start()
+
+    threading.Thread(target=buffer_mode_worker, daemon=True).start()
 
     server = ThreadingHTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     server.daemon_threads = True  # don't let a lingering /activity/stream connection block shutdown
