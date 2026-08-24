@@ -46,9 +46,11 @@ class VideoMAECpuEngine:
     # HF model id used only to load the matching image processor (resize/crop/
     # normalize) -- the classification weights come from model_path.
     PREPROCESSOR_MODEL_ID = "MCG-NJU/videomae-base-finetuned-kinetics"
+    NORMAL_LABEL = "normal"
 
-    def __init__(self, model_path: str, classes_path: str | None = None):
+    def __init__(self, model_path: str, classes_path: str | None = None, alert_threshold: float = 0.3):
         self.classes = self._load_classes(classes_path)
+        self.alert_threshold = alert_threshold
         self.session = None
         self.processor = None
         self._input_name = None
@@ -131,5 +133,20 @@ class VideoMAECpuEngine:
             }
             for i in top_indices
         ]
+
+        # Below alert_threshold, the top class isn't confident enough to act
+        # on -- fall back to "normal" (promoted to the front, using its own
+        # actual score rather than the fallen-through top score) instead of
+        # reporting a low-confidence action label as if it were a real event.
+        if (
+            predictions
+            and predictions[0]["score"] < self.alert_threshold
+            and predictions[0]["label"] != self.NORMAL_LABEL
+            and self.NORMAL_LABEL in self.classes
+        ):
+            normal_idx = self.classes.index(self.NORMAL_LABEL)
+            normal_prediction = {"label": self.NORMAL_LABEL, "score": float(probs[normal_idx])}
+            rest = [p for p in predictions if p["label"] != self.NORMAL_LABEL]
+            predictions = [normal_prediction] + rest[: k - 1]
 
         return {"mode": "videomae", "outputs": {"predictions": predictions}}

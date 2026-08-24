@@ -187,6 +187,12 @@ def _xclip_label(xclip_result):
     return str(label).strip().lower() if label else None
 
 
+def _xclip_confidence(xclip_result):
+    outputs = (xclip_result or {}).get("outputs", {})
+    label = outputs.get("label")
+    return outputs.get("scores", {}).get(label) if label else None
+
+
 def _videomae_label(videomae_result):
     predictions = (videomae_result or {}).get("outputs", {}).get("predictions") or []
     label = predictions[0]["label"] if predictions else None
@@ -208,11 +214,13 @@ def check_severity(videomae_result, xclip_result, alert_labels=ALERT_LABELS):
 
     Returns:
         {"mode": "severity", "level": "alert" | "warning" | None,
-         "videomae_label": str | None, "xclip_label": str | None}
+         "videomae_label": str | None, "xclip_label": str | None,
+         "xclip_confidence": float | None}
     `level` is None when nothing above warned or alerted.
     """
     videomae_label = _videomae_label(videomae_result)
     xclip_label = _xclip_label(xclip_result)
+    xclip_confidence = _xclip_confidence(xclip_result)
 
     level = None
     if xclip_label in alert_labels:
@@ -229,6 +237,7 @@ def check_severity(videomae_result, xclip_result, alert_labels=ALERT_LABELS):
         "level": level,
         "videomae_label": videomae_label,
         "xclip_label": xclip_label,
+        "xclip_confidence": xclip_confidence,
     }
 
 

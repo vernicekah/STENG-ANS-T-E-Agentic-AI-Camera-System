@@ -107,6 +107,9 @@ INTERNVL_DEVICE = os.environ.get("INTERNVL_DEVICE", "sakura2")
 _videomae_cfg = CONFIG["videomae"]
 VIDEOMAE_MODEL_PATH = os.environ.get("VIDEOMAE_MODEL_PATH", _resolve(_videomae_cfg.get("model_path")))
 VIDEOMAE_CLASSES_PATH = os.environ.get("VIDEOMAE_CLASSES_PATH", _resolve(_videomae_cfg.get("classes_path")))
+# Below this confidence, the top predicted action is reported as "normal"
+# instead -- see VideoMAECpuEngine.infer_clip.
+VIDEOMAE_ALERT_THRESHOLD = float(os.environ.get("VIDEOMAE_ALERT_THRESHOLD", _videomae_cfg.get("alert_threshold", 0.3)))
 
 _yoloe_cfg = CONFIG["yoloe"]
 YOLOE_MODEL_PATH = os.environ.get("YOLOE_MODEL_PATH", _resolve(_yoloe_cfg.get("model_path")))
@@ -1638,7 +1641,9 @@ engines: dict[str, InferenceBackend] = {
     ),
     "/infer/videomae": _build_engine(
         "/infer/videomae",
-        lambda: VideoMAECpuEngine(VIDEOMAE_MODEL_PATH, classes_path=VIDEOMAE_CLASSES_PATH),
+        lambda: VideoMAECpuEngine(
+            VIDEOMAE_MODEL_PATH, classes_path=VIDEOMAE_CLASSES_PATH, alert_threshold=VIDEOMAE_ALERT_THRESHOLD
+        ),
     ),
     "/infer/yoloe": _build_engine(
         "/infer/yoloe",

@@ -749,23 +749,24 @@ def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=F
     if verdict["level"] is None:
         return
     if verdict["level"] == "alert" and already_alerted:
-        print(f"[event_handler] severity alert suppressed (already alerted this clip via yamnet): videomae={verdict['videomae_label']} xclip={verdict['xclip_label']}")
+        print(f"[event_handler] severity alert suppressed (already alerted this clip via yamnet): videomae={verdict['videomae_label']} xclip={verdict['xclip_label']} (confidence={verdict['xclip_confidence']})")
         return
 
     if verdict["level"] == "alert" and not _severe_alert_allowed():
         print(
             f"[event_handler] severity alert suppressed by cooldown: "
-            f"videomae={verdict['videomae_label']} xclip={verdict['xclip_label']}"
+            f"videomae={verdict['videomae_label']} xclip={verdict['xclip_label']} (confidence={verdict['xclip_confidence']})"
         )
         return
 
     print(
         f"[event_handler] severity {verdict['level']}: "
-        f"videomae={verdict['videomae_label']} xclip={verdict['xclip_label']}"
+        f"videomae={verdict['videomae_label']} xclip={verdict['xclip_label']} (confidence={verdict['xclip_confidence']})"
     )
     publish_activity(
         "out", target="alerts", kind=kind, level=verdict["level"], source="severity",
         videomae_label=verdict["videomae_label"], xclip_label=verdict["xclip_label"],
+        xclip_confidence=verdict["xclip_confidence"],
     )
     alert_payload = {
         "ts": time.time(),
@@ -774,6 +775,7 @@ def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=F
         "source": "severity",
         "videomae_label": verdict["videomae_label"],
         "xclip_label": verdict["xclip_label"],
+        "xclip_confidence": verdict["xclip_confidence"],
     }
     publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
 

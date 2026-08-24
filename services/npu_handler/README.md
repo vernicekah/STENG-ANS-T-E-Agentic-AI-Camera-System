@@ -109,6 +109,7 @@ Set via environment variables:
 | `INTERNVL_TARGET` / `INTERNVL_DEVICE` | `ip` / `sakura2` | MERA target/device for InternVL |
 | `VIDEOMAE_MODEL_PATH` | from `config.cfg` | ONNX model file, runs on CPU |
 | `VIDEOMAE_CLASSES_PATH` | from `config.cfg` | Class labels (`.json` id→label or newline-separated) |
+| `VIDEOMAE_ALERT_THRESHOLD` | from `config.cfg` (`0.3`) | Below this confidence, the top predicted action is reported as `"normal"` instead |
 | `YOLOE_MODEL_PATH` | from `config.cfg` | YOLOE checkpoint (`.pt`) |
 | `YOLOE_CONF` | from `config.cfg` | Minimum detection confidence |
 | `YOLOE_CLASSES` | from `config.cfg` | Comma-separated open-vocabulary class prompts |
