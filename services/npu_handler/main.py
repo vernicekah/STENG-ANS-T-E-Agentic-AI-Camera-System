@@ -1,11 +1,20 @@
 import base64
 import json
+import logging
 import os
 import threading
 import time
 from abc import ABC, abstractmethod
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# dashboard.local's Kafka broker isn't reachable on every network this
+# process runs on (see docker-compose.yml/.env history) -- the yoloe model
+# consumer and friends retry forever in the background regardless (that's
+# fine, harmless), but kafka-python-ng logs a WARNING+ERROR pair on every
+# attempt, which floods the console during debugging. Silence the library's
+# own logger; doesn't change retry behavior, just the noise.
+logging.getLogger("kafka").setLevel(logging.CRITICAL)
 
 # This process runs directly on the host (no container, no /app WORKDIR) --
 # every path default below is resolved against this file's own directory so
@@ -619,8 +628,23 @@ class InternVLEngine(InferenceBackend):
         exp_logits = np.exp(logits - np.max(logits, axis=-1, keepdims=True))[0]
         probs = exp_logits / np.sum(exp_logits, axis=-1, keepdims=True)
         probs = probs.astype(np.float64)
-        probs /= probs.sum()
-        return int(np.random.multinomial(1, probs).argmax())
+        probs_sum = probs.sum()
+        if np.isfinite(probs_sum) and probs_sum > 0:
+            probs /= probs_sum
+        # Under heavy memory pressure the language model deployment
+        # occasionally emits NaN or otherwise borderline-invalid logits for
+        # a step; np.random.multinomial is strict about its pvals (rejects
+        # NaNs, negatives, and sums that drift just over 1.0 from float64
+        # rounding) and raises ValueError rather than sampling, which
+        # crashed the whole /infer/internvl call. Fall back to greedy
+        # argmax on the raw logits (NaN-safe) instead of failing the
+        # request outright -- masks the symptom, not why the model emits
+        # invalid logits in the first place.
+        try:
+            return int(np.random.multinomial(1, probs).argmax())
+        except ValueError:
+            safe_logits = np.nan_to_num(logits[0], nan=-np.inf, posinf=-np.inf, neginf=-np.inf)
+            return int(np.argmax(safe_logits))
 
     def _extract_embedding(self, embed_input: dict, predictor, id_length: int) -> np.ndarray:
         if predictor.__class__.__name__ == "InferenceSession":

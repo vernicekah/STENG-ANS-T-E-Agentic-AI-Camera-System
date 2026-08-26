@@ -19,5 +19,20 @@ TimeoutStartSec=600
 # Environment=SERVICE_PORT=8084
 # Environment=KAFKA_BOOTSTRAP_SERVERS=192.168.0.109:9092
 
+# Without this, Python fully buffers stdout when it isn't a TTY -- prints
+# (including "engine failed to load" messages) sit unflushed instead of
+# showing up in `journalctl`.
+Environment=PYTHONUNBUFFERED=1
+
+# embed/mlp are the deploy_arm_internvl3_* builds -- genuinely ARM aarch64
+# .so's (verified with `file`), matching this Pi's arch. main.py's own
+# defaults (deploy_internvl3_5-4B_*) point at a DIFFERENT, x86-64-compiled
+# build on KINGSTON that fails to dlopen here with a misleading "cannot
+# open shared object file: No such file or directory" -- don't be fooled
+# into thinking that means a missing file. LANGUAGE_MODEL_PATH and
+# VISION_MODEL_PATH need no override -- they already match the defaults.
+Environment=EMBED_MODEL_PATH=/home/genai-pc-1/Desktop/STENG-ANS-T-E-Agentic-AI-Camera-System/services/npu_handler/models/internvl/deploy_arm_internvl3_embed
+Environment=MLP_MODEL_PATH=/home/genai-pc-1/Desktop/STENG-ANS-T-E-Agentic-AI-Camera-System/services/npu_handler/models/internvl/deploy_arm_internvl3_mlp
+
 [Install]
 WantedBy=multi-user.target

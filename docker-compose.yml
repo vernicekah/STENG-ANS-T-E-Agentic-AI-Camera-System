@@ -66,12 +66,12 @@ services:
       RTSP_BITRATE: ${RTSP_BITRATE:-2000k}
       RTSP_RESTART_DELAY_SEC: ${RTSP_RESTART_DELAY_SEC:-2}
 
-      # Must stay above event_handler's EVENT_HANDLER_TIMEOUT (see ai_agent
-      # below, default 30s) or camera gives up on a slow NPU/InternVL request
-      # before ai_agent can respond -- surfaces as a harmless-but-noisy
+      # Must stay above ai_agent's EVENT_HANDLER_TIMEOUT (see ai_agent below,
+      # 160s) or camera gives up on a slow NPU/InternVL request before
+      # ai_agent can respond -- surfaces as a harmless-but-noisy
       # BrokenPipeError in ai_agent's logs, not an actual failure.
-      FRAME_SUBMIT_TIMEOUT_SEC: ${FRAME_SUBMIT_TIMEOUT_SEC:-35}
-      CLIP_SUBMIT_TIMEOUT_SEC: ${CLIP_SUBMIT_TIMEOUT_SEC:-35}
+      FRAME_SUBMIT_TIMEOUT_SEC: ${FRAME_SUBMIT_TIMEOUT_SEC:-170}
+      CLIP_SUBMIT_TIMEOUT_SEC: ${CLIP_SUBMIT_TIMEOUT_SEC:-170}
 
       CAPTURE_INTERVAL_SEC: ${CAPTURE_INTERVAL_SEC:-0.05}
       CLIP_DURATION_SEC: ${CLIP_DURATION_SEC:-5}
@@ -124,6 +124,11 @@ services:
       # for camera silently overrode this default too, making ai_agent POST
       # every clip back to itself in an unbounded forwarding loop.
       EVENT_HANDLER_CLIPS_URL: ${AI_AGENT_EVENT_HANDLER_CLIPS_URL:-http://event_handler:8082/clips}
+      # Must stay above event_handler's own NPU_REQUEST_TIMEOUT (config.cfg,
+      # 150s) -- event_handler's response to ai_agent waits on npu_handler
+      # first, and InternVL alone can take ~85-90s on this Pi's swap-heavy
+      # setup.
+      EVENT_HANDLER_TIMEOUT: ${EVENT_HANDLER_TIMEOUT:-160}
       SERVICE_PORT: 8083
       # startup domain (street/construction/road, see DOMAIN_YOLOE_CLASSES/
       # DOMAIN_INTERNVL_PROMPTS in main.py) -- normally switched live via a
