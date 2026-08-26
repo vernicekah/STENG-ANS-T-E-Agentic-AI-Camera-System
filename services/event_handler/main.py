@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2
 import numpy as np
 from kafka import KafkaConsumer, KafkaProducer
+from typing import Any
 
 from video_helper import decode_clip_frames, extract_clip_frames_b64, motion_centered_frames_b64
 from audio_helper import extract_clip_audio_f32
@@ -1120,13 +1121,6 @@ def _clean_summary_text(value):
     return " ".join(str(value or "").split())
 
 
-def _format_percentage(confidence):
-    try:
-        return f"{round(float(confidence) * 100)}%"
-    except (TypeError, ValueError):
-        return None
-
-
 def _collect_yoloe_pairs(result, limit=8):
     if not isinstance(result, dict):
         return []
@@ -1147,13 +1141,15 @@ def _collect_yoloe_pairs(result, limit=8):
 
     detections = [d for d in detections if isinstance(d, dict)]
     detections.sort(key=lambda item: float(item.get("confidence") or 0.0), reverse=True)
-    return [
-        (
-            str(item.get("class_name") or item.get("class") or item.get("label") or "unknown"),
-            float(item.get("confidence") or 0.0),
-        )
-        for item in detections[:limit]
-    ]
+    pairs = []
+    for item in detections[:limit]:
+        label = str(item.get("class_name") or item.get("class") or item.get("label") or "unknown")
+        try:
+            score = float(item.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        pairs.append({"label": label, "score": score})
+    return pairs
 
 
 def _collect_videomae_pairs(videomae_result, limit=5):
@@ -1162,7 +1158,12 @@ def _collect_videomae_pairs(videomae_result, limit=5):
     for item in predictions[:limit]:
         if not isinstance(item, dict):
             continue
-        pairs.append((str(item.get("label") or "unknown"), float(item.get("score") or 0.0)))
+        label = str(item.get("label") or "unknown")
+        try:
+            score = float(item.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        pairs.append({"label": label, "score": score})
     return pairs
 
 
@@ -1172,7 +1173,14 @@ def _collect_xclip_pairs(xclip_result, limit=1):
     if not isinstance(scores, dict) or not scores:
         return []
     ranked = sorted(scores.items(), key=lambda item: float(item[1] or 0.0), reverse=True)
-    return [(str(label), float(score or 0.0)) for label, score in ranked[:limit]]
+    pairs = []
+    for label, score in ranked[:limit]:
+        try:
+            s = float(score or 0.0)
+        except (TypeError, ValueError):
+            s = 0.0
+        pairs.append({"label": str(label), "score": s})
+    return pairs
 
 
 def _collect_yamnet_pairs(yamnet_result, limit=5):
@@ -1182,8 +1190,11 @@ def _collect_yamnet_pairs(yamnet_result, limit=5):
         if not isinstance(item, dict):
             continue
         label = item.get("class_name") or item.get("category") or "unknown"
-        score = item.get("confidence", item.get("score", 0.0))
-        pairs.append((str(label), float(score or 0.0)))
+        try:
+            score = float(item.get("confidence", item.get("score", 0.0)) or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        pairs.append({"label": str(label), "score": score})
     return pairs
 
 
@@ -1194,19 +1205,9 @@ def _collect_distilbert_pairs(whisper_result):
     if label is None or confidence is None:
         return []
     try:
-        return [(str(label), float(confidence))]
+        return [{"label": str(label), "score": float(confidence)}]
     except (TypeError, ValueError):
         return []
-
-
-def _format_pairs_line(prefix, pairs):
-    if not pairs:
-        return f"{prefix}:No output available for this event."
-    parts = []
-    for label, confidence in pairs:
-        pct = _format_percentage(confidence)
-        parts.append(f"{label} ({pct})" if pct is not None else label)
-    return f"{prefix}:{', '.join(parts)}"
 
 
 def build_aggregator_raw_model_output(
@@ -1217,23 +1218,28 @@ def build_aggregator_raw_model_output(
     yamnet_result,
     whisper_result,
 ):
+    """Build a structured JSON-ready dict of per-model outputs for the aggregator.
+
+    Previously this function returned a single concatenated text blob. To send
+    structured data to `npu_handler`, return a dict where each model's outputs
+    are represented as simple primitives or lists. The NPU side will convert
+    this back into the text form expected by the summarizer if necessary.
+    """
     internvl_text = _clean_summary_text(((internvl_result or {}).get("outputs") or {}).get("text"))
     whisper_text = _clean_summary_text((whisper_result or {}).get("transcript"))
 
-    lines = [
-        f"InternVL3:{internvl_text}" if internvl_text else "InternVL3:No output available for this event.",
-        _format_pairs_line("YOLOE", _collect_yoloe_pairs(primary_visual_result)),
-        _format_pairs_line("VideoMAE", _collect_videomae_pairs(videomae_result)),
-        _format_pairs_line("X-CLIP", _collect_xclip_pairs(xclip_result)),
-        "YOLO-DINO:No output available for this event.",
-        _format_pairs_line("YAMNet", _collect_yamnet_pairs(yamnet_result)),
-        f"Whisper:{whisper_text}" if whisper_text else "Whisper:No output available for this event.",
-        _format_pairs_line("DistilBERT", _collect_distilbert_pairs(whisper_result)),
-    ]
-    return "\n".join(lines)
+    return {
+        "internvl_text": internvl_text,
+        "yoloe_pairs": _collect_yoloe_pairs(primary_visual_result),
+        "videomae_pairs": _collect_videomae_pairs(videomae_result),
+        "xclip_pairs": _collect_xclip_pairs(xclip_result),
+        "yamnet_pairs": _collect_yamnet_pairs(yamnet_result),
+        "whisper_transcript": whisper_text,
+        "distilbert_pairs": _collect_distilbert_pairs(whisper_result),
+    }
 
 
-def call_aggregator_summary(raw_model_output: str):
+def call_aggregator_summary(raw_model_output: Any):
     try:
         payload = json.dumps({"raw_model_output": raw_model_output}).encode("utf-8")
         publish_activity("out", target="npu_handler", engine="aggregator", kind="summary", bytes=len(payload))

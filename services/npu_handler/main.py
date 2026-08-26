@@ -1992,6 +1992,88 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _format_percentage(self, confidence):
+        try:
+            return f"{round(float(confidence) * 100)}%"
+        except Exception:
+            return None
+
+    def _format_pairs_line(self, prefix, pairs):
+        norm = self._normalize_pairs(pairs)
+        if not norm:
+            return f"{prefix}:No output available for this event."
+        parts = []
+        for label, confidence in norm:
+            pct = self._format_percentage(confidence)
+            parts.append(f"{label} ({pct})" if pct is not None else str(label))
+        return f"{prefix}:{', '.join(parts)}"
+
+    def _normalize_pairs(self, pairs):
+        """Normalize various pair representations into list of (label, score).
+
+        Accepts:
+        - list of dicts: {"label": ..., "score": ...} or {"class_name": ..., "confidence": ...}
+        - list of lists/tuples: [label, score]
+        - legacy tuples
+        """
+        result = []
+        if not pairs:
+            return result
+        if isinstance(pairs, dict):
+            # unexpected dict at top-level, skip
+            return result
+        for item in pairs:
+            if isinstance(item, dict):
+                label = item.get("label") or item.get("class_name") or item.get("category") or item.get("name")
+                score = item.get("score", item.get("confidence", item.get("value")))
+                if label is None:
+                    continue
+                try:
+                    s = float(score or 0.0)
+                except (TypeError, ValueError):
+                    s = 0.0
+                result.append((str(label), s))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                label = item[0]
+                score = item[1]
+                try:
+                    s = float(score or 0.0)
+                except (TypeError, ValueError):
+                    s = 0.0
+                result.append((str(label), s))
+            else:
+                # skip unknown formats
+                continue
+        return result
+
+    def _convert_raw_model_output_to_text(self, raw):
+        """Convert structured `raw_model_output` (dict) into the text blob
+        expected by the aggregator summarizer. Accepts the JSON shape sent by
+        `event_handler.build_aggregator_raw_model_output`.
+        """
+        if not isinstance(raw, dict):
+            return str(raw or "")
+
+        internvl_text = (raw.get("internvl_text") or (raw.get("internvl") or {}).get("text") or "").strip()
+        whisper_text = (raw.get("whisper_transcript") or (raw.get("whisper") or {}).get("transcript") or "").strip()
+        yoloe = raw.get("yoloe_pairs") or raw.get("yoloe") or []
+        videomae = raw.get("videomae_pairs") or raw.get("videomae") or []
+        xclip = raw.get("xclip_pairs") or raw.get("xclip") or []
+        yamnet = raw.get("yamnet_pairs") or raw.get("yamnet") or []
+        distil = raw.get("distilbert_pairs") or raw.get("distilbert") or []
+
+        lines = [
+            f"InternVL3:{internvl_text}" if internvl_text else "InternVL3:No output available for this event.",
+            self._format_pairs_line("YOLOE", yoloe),
+            self._format_pairs_line("VideoMAE", videomae),
+            self._format_pairs_line("X-CLIP", xclip),
+            "YOLO-DINO:No output available for this event.",
+            self._format_pairs_line("YAMNet", yamnet),
+            f"Whisper:{whisper_text}" if whisper_text else "Whisper:No output available for this event.",
+            self._format_pairs_line("DistilBERT", distil),
+        ]
+        return "\n".join(lines)
+
     def _handle_aggregator_summary(self):
         """POST /infer/aggregator {"raw_model_output": "...", ...}
 
@@ -2001,9 +2083,15 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         try:
             payload = json.loads(self.rfile.read(length))
-            raw_model_output = str(payload.get("raw_model_output") or "").strip()
+            raw_model_output = payload.get("raw_model_output")
+            # Accept either the legacy text blob or the new structured JSON dict.
+            if isinstance(raw_model_output, dict):
+                raw_model_output = self._convert_raw_model_output_to_text(raw_model_output)
+            else:
+                raw_model_output = str(raw_model_output or "").strip()
+
             if not raw_model_output:
-                raise ValueError("'raw_model_output' must be a non-empty string")
+                raise ValueError("'raw_model_output' must be a non-empty string or non-empty dict")
 
             start = time.time()
             result = aggregator_engine.summarize(
