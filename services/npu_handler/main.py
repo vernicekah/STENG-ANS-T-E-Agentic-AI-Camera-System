@@ -58,6 +58,7 @@ from yoloe import YOLOEEngine
 from xclip_engine import XClipEngine
 from videomae_engine import VideoMAECpuEngine
 from fusion_engine import FusionEngine
+from aggregator import AggregatorEngine
 from config_loader import CONFIG
 
 from collections import deque
@@ -169,6 +170,19 @@ DISTILBERT_MODEL_PATH = os.environ.get("DISTILBERT_MODEL_PATH", str(BASE_DIR / "
 DISTILBERT_MAX_LENGTH = int(os.environ.get("DISTILBERT_MAX_LENGTH", "128"))
 DISTILBERT_ALERT_THRESHOLD = float(os.environ.get("DISTILBERT_ALERT_THRESHOLD", "0.80"))
 DISTILBERT_DEVICE = os.environ.get("DISTILBERT_DEVICE")
+
+_aggregator_cfg = CONFIG["aggregator"] if CONFIG.has_section("aggregator") else {}
+AGGREGATOR_MODEL_PATH = os.environ.get(
+    "AGGREGATOR_MODEL_PATH",
+    _resolve(_aggregator_cfg.get("model_path", "models/aggregator")),
+)
+AGGREGATOR_TARGET = os.environ.get("AGGREGATOR_TARGET", _aggregator_cfg.get("target", "ip"))
+AGGREGATOR_DEVICE = os.environ.get("AGGREGATOR_DEVICE", _aggregator_cfg.get("device", "sakura2"))
+AGGREGATOR_DEVICE_IDS = os.environ.get("AGGREGATOR_DEVICE_IDS", _aggregator_cfg.get("device_ids"))
+AGGREGATOR_FLAGS = os.environ.get(
+    "AGGREGATOR_FLAGS",
+    _aggregator_cfg.get("model_flags", "max_new_tokens=350,temperature=0.2,do_sample=0,template=1"),
+)
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -1618,6 +1632,14 @@ whisper_engine = WhisperEngine(
     alert_threshold=DISTILBERT_ALERT_THRESHOLD,
 )
 
+aggregator_engine = AggregatorEngine(
+    model_path=AGGREGATOR_MODEL_PATH,
+    target=AGGREGATOR_TARGET,
+    device=AGGREGATOR_DEVICE,
+    device_ids=parse_device_ids(AGGREGATOR_DEVICE_IDS),
+    model_flags=AGGREGATOR_FLAGS,
+)
+
 # YAMNet's live loop hands the mic over to Whisper on speech detection (see
 # YamnetEngine._run_whisper_handoff) rather than both engines opening their
 # own mic stream at once -- Whisper is started/stopped on demand, not here.
@@ -1970,9 +1992,49 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _handle_aggregator_summary(self):
+        """POST /infer/aggregator {"raw_model_output": "...", ...}
+
+        Converts collated event evidence text into the normalized event prompt
+        and runs the local summarizer model.
+        """
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            payload = json.loads(self.rfile.read(length))
+            raw_model_output = str(payload.get("raw_model_output") or "").strip()
+            if not raw_model_output:
+                raise ValueError("'raw_model_output' must be a non-empty string")
+
+            start = time.time()
+            result = aggregator_engine.summarize(
+                raw_model_output=raw_model_output,
+                model_flags=payload.get("model_flags"),
+                event_instruction=payload.get("event_instruction"),
+            )
+            latency_ms = (time.time() - start) * 1000
+
+            response = {"mode": "aggregator", **result, "latency_ms": latency_ms}
+            status_code = 200 if result.get("status") in ("success", "fallback") else 400
+            set_status("running", last_infer_at=time.time(), latency_ms=latency_ms)
+        except Exception as exc:
+            set_status("degraded", reason=str(exc))
+            response = {"status": "error", "mode": "aggregator", "message": str(exc)}
+            status_code = 400
+
+        body = json.dumps(response).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         if self.path == "/models/yoloe":
             self._handle_yoloe_upload()
+            return
+
+        if self.path == "/infer/aggregator":
+            self._handle_aggregator_summary()
             return
 
         if self.path == "/infer/whisper":
@@ -2065,6 +2127,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     loaded = {path: engine.is_loaded for path, engine in engines.items()}
     loaded.update({path: engine.is_loaded for path, engine in live_engines.items()})
+    loaded["/infer/aggregator"] = aggregator_engine.is_loaded
     set_status("running", models_loaded=loaded)
 
     threading.Thread(target=yoloe_model_consumer, daemon=True).start()
@@ -2080,7 +2143,7 @@ def main():
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
         "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, POST /infer/yoloe, "
-        "POST /infer/xclip, POST /infer/fusion, POST /infer/yamnet, POST /models/yoloe, "
+        "POST /infer/xclip, POST /infer/fusion, POST /infer/yamnet, POST /infer/aggregator, POST /models/yoloe, "
         "GET /audio/yamnet, GET /audio/whisper)"
     )
     server.serve_forever()

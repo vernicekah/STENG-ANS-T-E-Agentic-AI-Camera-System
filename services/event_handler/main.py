@@ -43,8 +43,13 @@ NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_YAMNET_URL = os.environ.get("NPU_YAMNET_URL", CONFIG.get("npu", "yamnet_url"))
 NPU_WHISPER_URL = os.environ.get("NPU_WHISPER_URL", CONFIG.get("npu", "whisper_url"))
 NPU_INTERNVL_URL = os.environ.get("NPU_INTERNVL_URL", CONFIG.get("npu", "internvl_url"))
+NPU_AGGREGATOR_URL = os.environ.get(
+    "NPU_AGGREGATOR_URL",
+    CONFIG.get("npu", "aggregator_url", fallback="http://host.docker.internal:8084/infer/aggregator"),
+)
 DEFAULT_INTERNVL_PROMPT = "Describe what is happening in this image in one sentence."
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
+AGGREGATOR_REQUEST_TIMEOUT = float(os.environ.get("AGGREGATOR_REQUEST_TIMEOUT", NPU_REQUEST_TIMEOUT))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
 CAMERA_UNATTENDED_VERDICT_URL = os.environ.get(
     "CAMERA_UNATTENDED_VERDICT_URL", CONFIG.get("camera", "unattended_verdict_url")
@@ -1111,6 +1116,146 @@ def _event_confidence(primary_visual, videomae_result, xclip_result, yamnet_resu
     return max(0.0, min(1.0, max(scores)))
 
 
+def _clean_summary_text(value):
+    return " ".join(str(value or "").split())
+
+
+def _format_percentage(confidence):
+    try:
+        return f"{round(float(confidence) * 100)}%"
+    except (TypeError, ValueError):
+        return None
+
+
+def _collect_yoloe_pairs(result, limit=8):
+    if not isinstance(result, dict):
+        return []
+
+    detections = []
+    outputs = result.get("outputs")
+    if isinstance(outputs, dict) and isinstance(outputs.get("detections"), list):
+        detections.extend(outputs["detections"])
+
+    frames = result.get("frames")
+    if isinstance(frames, list):
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            frame_outputs = frame.get("outputs")
+            if isinstance(frame_outputs, dict) and isinstance(frame_outputs.get("detections"), list):
+                detections.extend(frame_outputs["detections"])
+
+    detections = [d for d in detections if isinstance(d, dict)]
+    detections.sort(key=lambda item: float(item.get("confidence") or 0.0), reverse=True)
+    return [
+        (
+            str(item.get("class_name") or item.get("class") or item.get("label") or "unknown"),
+            float(item.get("confidence") or 0.0),
+        )
+        for item in detections[:limit]
+    ]
+
+
+def _collect_videomae_pairs(videomae_result, limit=5):
+    predictions = ((videomae_result or {}).get("outputs") or {}).get("predictions") or []
+    pairs = []
+    for item in predictions[:limit]:
+        if not isinstance(item, dict):
+            continue
+        pairs.append((str(item.get("label") or "unknown"), float(item.get("score") or 0.0)))
+    return pairs
+
+
+def _collect_xclip_pairs(xclip_result, limit=1):
+    outputs = (xclip_result or {}).get("outputs") or {}
+    scores = outputs.get("scores") or {}
+    if not isinstance(scores, dict) or not scores:
+        return []
+    ranked = sorted(scores.items(), key=lambda item: float(item[1] or 0.0), reverse=True)
+    return [(str(label), float(score or 0.0)) for label, score in ranked[:limit]]
+
+
+def _collect_yamnet_pairs(yamnet_result, limit=5):
+    detections = (yamnet_result or {}).get("detections") or []
+    pairs = []
+    for item in detections[:limit]:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("class_name") or item.get("category") or "unknown"
+        score = item.get("confidence", item.get("score", 0.0))
+        pairs.append((str(label), float(score or 0.0)))
+    return pairs
+
+
+def _collect_distilbert_pairs(whisper_result):
+    classification = (whisper_result or {}).get("classification") or {}
+    label = classification.get("label")
+    confidence = classification.get("confidence")
+    if label is None or confidence is None:
+        return []
+    try:
+        return [(str(label), float(confidence))]
+    except (TypeError, ValueError):
+        return []
+
+
+def _format_pairs_line(prefix, pairs):
+    if not pairs:
+        return f"{prefix}:No output available for this event."
+    parts = []
+    for label, confidence in pairs:
+        pct = _format_percentage(confidence)
+        parts.append(f"{label} ({pct})" if pct is not None else label)
+    return f"{prefix}:{', '.join(parts)}"
+
+
+def build_aggregator_raw_model_output(
+    internvl_result,
+    primary_visual_result,
+    videomae_result,
+    xclip_result,
+    yamnet_result,
+    whisper_result,
+):
+    internvl_text = _clean_summary_text(((internvl_result or {}).get("outputs") or {}).get("text"))
+    whisper_text = _clean_summary_text((whisper_result or {}).get("transcript"))
+
+    lines = [
+        f"InternVL3:{internvl_text}" if internvl_text else "InternVL3:No output available for this event.",
+        _format_pairs_line("YOLOE", _collect_yoloe_pairs(primary_visual_result)),
+        _format_pairs_line("VideoMAE", _collect_videomae_pairs(videomae_result)),
+        _format_pairs_line("X-CLIP", _collect_xclip_pairs(xclip_result)),
+        "YOLO-DINO:No output available for this event.",
+        _format_pairs_line("YAMNet", _collect_yamnet_pairs(yamnet_result)),
+        f"Whisper:{whisper_text}" if whisper_text else "Whisper:No output available for this event.",
+        _format_pairs_line("DistilBERT", _collect_distilbert_pairs(whisper_result)),
+    ]
+    return "\n".join(lines)
+
+
+def call_aggregator_summary(raw_model_output: str):
+    try:
+        payload = json.dumps({"raw_model_output": raw_model_output}).encode("utf-8")
+        publish_activity("out", target="npu_handler", engine="aggregator", kind="summary", bytes=len(payload))
+        request = urllib.request.Request(
+            NPU_AGGREGATOR_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=AGGREGATOR_REQUEST_TIMEOUT) as response:
+            result = json.loads(response.read())
+            publish_activity(
+                "in", source="npu_handler", engine="aggregator", kind="summary",
+                mode=result.get("mode"), latency_ms=result.get("latency_ms"), status=result.get("status"),
+            )
+            return result
+    except Exception as exc:
+        publish_activity("in", source="npu_handler", engine="aggregator", kind="summary", error=str(exc))
+        print(f"[event_handler] Failed to send to NPU (aggregator): {exc}")
+        return {"status": "error", "mode": "aggregator", "summary": None, "message": str(exc)}
+
+
 def npu_worker():
     while not _shutdown_event.is_set():
         item = pop_best_buffered()
@@ -1231,6 +1376,18 @@ def npu_worker():
                 print(f"[event_handler] failed to extract events.detected frame_b64: {exc}")
                 frame_b64 = None
 
+            raw_model_output = build_aggregator_raw_model_output(
+                internvl_result=internvl_result,
+                primary_visual_result=result,
+                videomae_result=videomae_result,
+                xclip_result=xclip_result,
+                yamnet_result=yamnet_result,
+                whisper_result=whisper_result,
+            )
+            summary_result = call_aggregator_summary(raw_model_output)
+
+
+            # Add the event summary to the event payload 
             event_payload = {
                 "ts": time.time(),
                 "kind": kind,
@@ -1284,6 +1441,7 @@ def npu_worker():
                 # events.detected fields above remain in the requested shape.
                 "primary_visual": primary_visual,
                 "model_outputs": model_outputs,
+                "event_summary": summary_result.get("summary") if isinstance(summary_result, dict) else None,
             }
             publish_to_kafka(
                 Handler.producer,
