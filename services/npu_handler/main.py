@@ -96,7 +96,7 @@ DINO_DEVICE = os.environ.get("DINO_DEVICE", "sakura2")
 VISION_MODEL_PATH = os.environ.get("VISION_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "vision_model.onnx"))
 EMBED_MODEL_PATH = os.environ.get("EMBED_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "deploy_internvl3_5-4B_embed"))
 MLP_MODEL_PATH = os.environ.get("MLP_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "deploy_internvl3_5-4B_mlp"))
-LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "deploy_internvl3_5-4B_finetuned_language_sl16_kv1024"))
+LANGUAGE_MODEL_PATH = os.environ.get("LANGUAGE_MODEL_PATH", str(BASE_DIR / "models" / "internvl" / "deploy_internvl3_5-4B_language_sl16_kv1024"))
 INTERNVL_TARGET = os.environ.get("INTERNVL_TARGET", "ip")
 INTERNVL_DEVICE = os.environ.get("INTERNVL_DEVICE", "sakura2")
 
@@ -700,7 +700,15 @@ class InternVLEngine(InferenceBackend):
 
         decoded_text = self.tokenizer.decode(generated_tokens, skip_special_tokens=True)
 
-        return {"mode": "internvl", "outputs": {"text": decoded_text, "prompt": text}}
+        return {
+            "mode": "internvl",
+            "outputs": {
+                "text": decoded_text,
+                "prompt": text,
+                "max_tokens": max_tokens,
+                "generated_tokens": len(generated_tokens),
+            },
+        }
 
     def infer_clip(
             self,
@@ -2016,8 +2024,30 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
             extra_kwargs = {}
-            if isinstance(engine, InternVLEngine) and "text" in payload:
-                extra_kwargs["text"] = payload["text"]
+            if isinstance(engine, InternVLEngine):
+                if "text" in payload:
+                    extra_kwargs["text"] = payload["text"]
+                if "model_flags" in payload:
+                    model_flags = payload["model_flags"]
+                    if isinstance(model_flags, dict):
+                        max_tokens = int(model_flags.get("max_tokens", 200))
+                    elif isinstance(model_flags, str):
+                        max_tokens = 200
+                        for part in model_flags.split(","):
+                            key, separator, value = part.partition("=")
+                            if separator and key.strip() == "max_tokens":
+                                max_tokens = int(value.strip())
+                                break
+                    else:
+                        raise ValueError("internvl model_flags must be a string or JSON object")
+                    if max_tokens < 50 or max_tokens > 500:
+                        raise ValueError("InternVL max_tokens must be between 50 and 500")
+                    extra_kwargs["model_flags"] = f"max_tokens={max_tokens}"
+            if isinstance(engine, XClipEngine) and "prompts" in payload:
+                prompts = payload["prompts"]
+                if not isinstance(prompts, dict):
+                    raise ValueError("xclip prompts must be an action -> description object")
+                extra_kwargs["prompts"] = prompts
             if isinstance(engine, DinoEngine):
                 if "point" in payload:
                     extra_kwargs["point"] = tuple(payload["point"])

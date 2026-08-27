@@ -560,7 +560,13 @@ def send_frame_to_event_handler(frame, unattended_keys=None, timeout=FRAME_SUBMI
     frame is reporting so an operator's later ignore/claimed verdict can be
     matched back to them.
     """
-    body = {"image_b64": _encode_image_b64(frame)}
+    body = {
+        "image_b64": _encode_image_b64(frame),
+        "camera_id": CAMERA_ID,
+        "location": CAMERA_LOCATION,
+        "building_name": BUILDING_NAME,
+        "region": REGION,
+    }
     if unattended_keys:
         body["unattended_keys"] = [list(key) for key in unattended_keys]
     return _post_json(EVENT_HANDLER_URL, body, timeout=timeout)

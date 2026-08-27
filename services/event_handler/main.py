@@ -33,6 +33,15 @@ OPERATOR_DECISIONS_TOPIC = os.environ.get(
 # set_buffer_mode()/get_buffer_mode() and buffer_mode_worker() below) without
 # restarting event_handler.
 BUFFER_MODE_TOPIC = os.environ.get("BUFFER_MODE_TOPIC", CONFIG.get("kafka", "buffer_mode_topic"))
+MODEL_CONFIG_TOPIC = os.environ.get(
+    "MODEL_CONFIG_TOPIC",
+    CONFIG.get("kafka", "model_config_topic", fallback="model.config"),
+)
+UNATTENDED_TOPIC = os.environ.get(
+    "UNATTENDED_TOPIC",
+    CONFIG.get("kafka", "unattended_topic", fallback="unattended.detected"),
+)
+CAMERA_ID = os.environ.get("CAMERA_ID", "Camera01")
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", CONFIG.get("kafka", "bootstrap_servers"))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", CONFIG.get("server", "service_port")))
 NPU_HANDLER_URL = os.environ.get("NPU_HANDLER_URL", CONFIG.get("npu", "handler_url"))
@@ -125,6 +134,106 @@ def set_domain_config(config: dict):
 def get_domain_config() -> dict:
     with _domain_config_lock:
         return dict(_domain_config)
+
+
+# Global operator-managed model configuration delivered by the dashboard on
+# Kafka model.config.  The domain config from ai_agent remains the fallback,
+# but Management Console values take precedence when present.
+_management_config_lock = threading.Lock()
+_management_config = {
+    "revision": 0,
+    "internvl_prompt": None,
+    "internvl_max_tokens": 200,
+    "yoloe_items": None,
+    "xclip_actions": None,
+}
+
+
+def set_management_config(config: dict):
+    with _management_config_lock:
+        incoming_revision = int((config or {}).get("revision") or 0)
+        current_revision = int(_management_config.get("revision") or 0)
+        if incoming_revision < current_revision:
+            return False
+
+        prompt = str((config or {}).get("internvl_prompt") or "").strip() or None
+        try:
+            internvl_max_tokens = int((config or {}).get("internvl_max_tokens", 200))
+        except (TypeError, ValueError):
+            internvl_max_tokens = 200
+        internvl_max_tokens = max(50, min(500, internvl_max_tokens))
+
+        raw_yoloe = (config or {}).get("yoloe_items")
+        yoloe_items = None
+        if isinstance(raw_yoloe, list):
+            yoloe_items = []
+            seen = set()
+            for value in raw_yoloe:
+                item = str(value or "").strip()
+                key = item.casefold()
+                if item and key not in seen:
+                    seen.add(key)
+                    yoloe_items.append(item)
+            if not yoloe_items:
+                yoloe_items = None
+
+        raw_actions = (config or {}).get("xclip_actions")
+        xclip_actions = None
+        if isinstance(raw_actions, list):
+            xclip_actions = []
+            seen = set()
+            for value in raw_actions:
+                if not isinstance(value, dict):
+                    continue
+                action = str(value.get("action") or "").strip()
+                description = str(value.get("description") or "").strip()
+                key = action.casefold()
+                if action and description and key not in seen:
+                    seen.add(key)
+                    xclip_actions.append({
+                        "action": action,
+                        "description": description,
+                    })
+            if not xclip_actions:
+                xclip_actions = None
+
+        _management_config.update({
+            "revision": incoming_revision,
+            "internvl_prompt": prompt,
+            "internvl_max_tokens": internvl_max_tokens,
+            "yoloe_items": yoloe_items,
+            "xclip_actions": xclip_actions,
+        })
+        return True
+
+
+def get_management_config() -> dict:
+    with _management_config_lock:
+        return {
+            "revision": _management_config.get("revision", 0),
+            "internvl_prompt": _management_config.get("internvl_prompt"),
+            "internvl_max_tokens": int(_management_config.get("internvl_max_tokens") or 200),
+            "yoloe_items": list(_management_config["yoloe_items"])
+            if _management_config.get("yoloe_items") else None,
+            "xclip_actions": [dict(item) for item in _management_config["xclip_actions"]]
+            if _management_config.get("xclip_actions") else None,
+        }
+
+
+def get_active_yoloe_classes():
+    managed = get_management_config().get("yoloe_items")
+    return managed or get_domain_config().get("yoloe_classes")
+
+
+def get_active_xclip_prompts():
+    actions = get_management_config().get("xclip_actions")
+    if not actions:
+        return None
+    return {
+        item["action"]: item["description"]
+        for item in actions
+        if item.get("action") and item.get("description")
+    } or None
 
 
 def set_status(status: str, **detail):
@@ -524,6 +633,34 @@ class Handler(BaseHTTPRequestHandler):
                 "in", source="camera", kind=kind, bytes=len(data),
                 **({"unattended_keys": unattended_keys} if unattended_keys else {}),
             )
+            if unattended_keys:
+                detected_ts = time.time()
+                effective_camera_id = str(camera_id or CAMERA_ID or "unknown")
+                detection_id = (
+                    f"{effective_camera_id}-unattended-{int(detected_ts * 1000)}"
+                )
+                unattended_payload = {
+                    "detection_id": detection_id,
+                    "ts": detected_ts,
+                    "kind": "unattended_object",
+                    "camera_id": effective_camera_id,
+                    "location": metadata.get("location"),
+                    "building_name": metadata.get("building_name"),
+                    "region": metadata.get("region"),
+                    "unattended_keys": unattended_keys,
+                    "count": len(unattended_keys),
+                }
+                publish_to_kafka(
+                    self.producer,
+                    UNATTENDED_TOPIC,
+                    json.dumps(unattended_payload).encode("utf-8"),
+                    key=effective_camera_id.encode("utf-8"),
+                )
+                print(
+                    f"[event_handler] unattended notification ready "
+                    f"topic='{UNATTENDED_TOPIC}' camera_id={effective_camera_id} "
+                    f"count={len(unattended_keys)}"
+                )
             # Preserve the original Kafka wire contract:
             #   camera.frames -> raw JPEG bytes, no JSON envelope, no key
             #   camera.clips  -> raw MP4 bytes, key=camera_id when present
@@ -558,7 +695,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=False, classes=None):
+def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=False, classes=None, prompts=None):
     """POST data to one of npu_handler's /infer/* routes.
 
     Single frames go through the image_b64 field; clips are decoded into
@@ -592,6 +729,8 @@ def send_to_npu(data, kind="frame", url=None, engine="yoloe", motion_centered=Fa
             body = {"image_b64": base64.b64encode(data).decode("ascii")}
         if classes:
             body["classes"] = classes
+        if prompts:
+            body["prompts"] = prompts
 
         payload = json.dumps(body).encode("utf-8")
         publish_activity("out", target="npu_handler", engine=engine, kind=kind, bytes=len(payload))
@@ -638,10 +777,24 @@ def call_internvl(data, kind="frame"):
         print(f"[event_handler] internvl: failed to extract a frame from {kind}: {exc}")
         return None
 
-    prompt = get_domain_config().get("internvl_prompt") or DEFAULT_INTERNVL_PROMPT
+    managed = get_management_config()
+    prompt = (
+        managed.get("internvl_prompt")
+        or get_domain_config().get("internvl_prompt")
+        or DEFAULT_INTERNVL_PROMPT
+    )
+    max_tokens = max(50, min(500, int(managed.get("internvl_max_tokens") or 200)))
+    print(
+        f"[event_handler] InternVL prompt revision={managed.get('revision', 0)} "
+        f"max_tokens={max_tokens} prompt={prompt!r}"
+    )
 
     try:
-        body = {"image_b64": frame_b64, "text": prompt}
+        body = {
+            "image_b64": frame_b64,
+            "text": prompt,
+            "model_flags": f"max_tokens={max_tokens}",
+        }
         payload = json.dumps(body).encode("utf-8")
         publish_activity("out", target="npu_handler", engine="internvl", kind=kind, bytes=len(payload))
         request = urllib.request.Request(
@@ -1124,7 +1277,7 @@ def npu_worker():
             print(f"[event_handler] internvl result: mode={internvl_result.get('mode')} "
                   f"text={internvl_result.get('outputs', {}).get('text')}")
 
-        result = send_to_npu(data, kind=kind, classes=get_domain_config().get("yoloe_classes"))
+        result = send_to_npu(data, kind=kind, classes=get_active_yoloe_classes())
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")
             raise_ppe_warning(kind, result)
@@ -1146,7 +1299,14 @@ def npu_worker():
                 print(f"[event_handler] videomae result: mode={videomae_result.get('mode')} "
                       f"predictions={videomae_result.get('outputs', {}).get('predictions')}")
 
-            xclip_result = send_to_npu(data, kind=kind, url=NPU_XCLIP_URL, engine="xclip", motion_centered=True)
+            xclip_result = send_to_npu(
+                data,
+                kind=kind,
+                url=NPU_XCLIP_URL,
+                engine="xclip",
+                motion_centered=True,
+                prompts=get_active_xclip_prompts(),
+            )
             if xclip_result is not None:
                 xclip_outputs = xclip_result.get("outputs", {})
                 xclip_label = xclip_outputs.get("label")
@@ -1426,6 +1586,83 @@ def buffer_mode_worker():
         consumer.close()
 
 
+
+def model_config_worker():
+    """Receive the dashboard Management Console configuration over Kafka.
+
+    Each physical camera uses its own consumer group so model.config is
+    broadcast to every camera rather than load-balanced between cameras.
+    The topic is replayed from the beginning for a new camera group; revision
+    numbers ensure the newest configuration wins.
+    """
+    backoff = 5
+    consumer = None
+    group_id = f"event-handler-model-config-{CAMERA_ID}"
+
+    while not _shutdown_event.is_set():
+        try:
+            if consumer is None:
+                consumer = KafkaConsumer(
+                    MODEL_CONFIG_TOPIC,
+                    bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                    auto_offset_reset="earliest",
+                    group_id=group_id,
+                    consumer_timeout_ms=1000,
+                )
+                print(
+                    f"[event_handler] consuming Management Console config "
+                    f"from '{MODEL_CONFIG_TOPIC}' for camera_id={CAMERA_ID} "
+                    f"group_id={group_id}"
+                )
+
+            for message in consumer:
+                try:
+                    config = json.loads(message.value)
+                    if not isinstance(config, dict):
+                        raise ValueError("payload must be a JSON object")
+                    if config.get("type") not in (None, "model_config"):
+                        continue
+
+                    scope = config.get("scope", "global")
+                    target_camera_id = config.get("camera_id")
+                    if scope not in ("global", CAMERA_ID) and target_camera_id not in (None, CAMERA_ID):
+                        continue
+
+                    applied = set_management_config(config)
+                    if applied:
+                        active = get_management_config()
+                        print(
+                            f"[event_handler] applied model config "
+                            f"revision={active.get('revision')} "
+                            f"internvl_prompt={active.get('internvl_prompt')!r} "
+                            f"internvl_max_tokens={active.get('internvl_max_tokens')} "
+                            f"yoloe_items={len(active.get('yoloe_items') or [])} "
+                            f"xclip_actions={len(active.get('xclip_actions') or [])}"
+                        )
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    print(
+                        f"[event_handler] malformed model.config message, "
+                        f"dropping: {exc}"
+                    )
+                    continue
+
+                if _shutdown_event.is_set():
+                    break
+
+            backoff = 5
+        except Exception as exc:
+            print(
+                f"[event_handler] model config consumer error ({exc}), "
+                f"reconnecting in {backoff}s"
+            )
+            consumer = None
+            _shutdown_event.wait(backoff)
+            backoff = min(backoff * 2, 60)
+
+    if consumer is not None:
+        consumer.close()
+
+
 def main():
     set_status("running")
 
@@ -1439,6 +1676,7 @@ def main():
     decisions_worker.start()
 
     threading.Thread(target=buffer_mode_worker, daemon=True).start()
+    threading.Thread(target=model_config_worker, daemon=True).start()
 
     server = ThreadingHTTPServer(("0.0.0.0", SERVICE_PORT), Handler)
     server.daemon_threads = True  # don't let a lingering /activity/stream connection block shutdown
