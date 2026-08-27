@@ -44,6 +44,10 @@ NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_YAMNET_URL = os.environ.get("NPU_YAMNET_URL", CONFIG.get("npu", "yamnet_url"))
 NPU_WHISPER_URL = os.environ.get("NPU_WHISPER_URL", CONFIG.get("npu", "whisper_url"))
 NPU_INTERNVL_URL = os.environ.get("NPU_INTERNVL_URL", CONFIG.get("npu", "internvl_url"))
+NPU_FUSION_URL = os.environ.get(
+    "NPU_FUSION_URL",
+    CONFIG.get("npu", "fusion_url", fallback="http://host.docker.internal:8084/infer/fusion"),
+)
 NPU_AGGREGATOR_URL = os.environ.get(
     "NPU_AGGREGATOR_URL",
     CONFIG.get("npu", "aggregator_url", fallback="http://host.docker.internal:8084/infer/aggregator"),
@@ -1217,6 +1221,7 @@ def build_aggregator_raw_model_output(
     xclip_result,
     yamnet_result,
     whisper_result,
+    fusion_result=None,
 ):
     """Build a structured JSON-ready dict of per-model outputs for the aggregator.
 
@@ -1231,6 +1236,7 @@ def build_aggregator_raw_model_output(
     return {
         "internvl_text": internvl_text,
         "yoloe_pairs": _collect_yoloe_pairs(primary_visual_result),
+        "yolo_dino_pairs": _collect_yoloe_pairs(fusion_result),
         "videomae_pairs": _collect_videomae_pairs(videomae_result),
         "xclip_pairs": _collect_xclip_pairs(xclip_result),
         "yamnet_pairs": _collect_yamnet_pairs(yamnet_result),
@@ -1288,6 +1294,18 @@ def npu_worker():
                 if overlay_frames:
                     send_overlay_clip_to_camera(overlay_frames)
                     publish_activity("out", target="camera", kind=kind, frames=len(overlay_frames))
+
+        # DINOv3-YOLO fusion detector -- runs right after yoloe on the same
+        # input so its detections join the event evidence. Clips are sent
+        # motion-centered (like videomae/xclip) to cap the per-frame DINOv3
+        # NPU passes rather than running every decoded frame.
+        fusion_result = send_to_npu(
+            data, kind=kind, url=NPU_FUSION_URL, engine="fusion",
+            motion_centered=(kind == "clip"),
+        )
+        if fusion_result is not None:
+            print(f"[event_handler] fusion result: mode={fusion_result.get('mode')} "
+                  f"detections={[p['label'] for p in _collect_yoloe_pairs(fusion_result)]}")
 
         videomae_result = xclip_result = yamnet_result = None
         fusion_verdict = None
@@ -1365,6 +1383,7 @@ def npu_worker():
             model_outputs = {
                 "internvl": _without_binary_media(internvl_result),
                 "primary_visual": _without_binary_media(result),
+                "yolo_dino": _without_binary_media(fusion_result),
                 "videomae": _without_binary_media(videomae_result),
                 "xclip": _without_binary_media(xclip_result),
                 "yamnet": _without_binary_media(yamnet_result),
@@ -1389,6 +1408,7 @@ def npu_worker():
                 xclip_result=xclip_result,
                 yamnet_result=yamnet_result,
                 whisper_result=whisper_result,
+                fusion_result=fusion_result,
             )
             summary_result = call_aggregator_summary(raw_model_output)
 

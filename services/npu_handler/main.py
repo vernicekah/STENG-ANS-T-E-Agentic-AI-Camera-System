@@ -2057,6 +2057,7 @@ class Handler(BaseHTTPRequestHandler):
         internvl_text = (raw.get("internvl_text") or (raw.get("internvl") or {}).get("text") or "").strip()
         whisper_text = (raw.get("whisper_transcript") or (raw.get("whisper") or {}).get("transcript") or "").strip()
         yoloe = raw.get("yoloe_pairs") or raw.get("yoloe") or []
+        yolo_dino = raw.get("yolo_dino_pairs") or raw.get("yolo_dino") or []
         videomae = raw.get("videomae_pairs") or raw.get("videomae") or []
         xclip = raw.get("xclip_pairs") or raw.get("xclip") or []
         yamnet = raw.get("yamnet_pairs") or raw.get("yamnet") or []
@@ -2067,7 +2068,7 @@ class Handler(BaseHTTPRequestHandler):
             self._format_pairs_line("YOLOE", yoloe),
             self._format_pairs_line("VideoMAE", videomae),
             self._format_pairs_line("X-CLIP", xclip),
-            "YOLO-DINO:No output available for this event.",
+            self._format_pairs_line("YOLO-DINO", yolo_dino),
             self._format_pairs_line("YAMNet", yamnet),
             f"Whisper:{whisper_text}" if whisper_text else "Whisper:No output available for this event.",
             self._format_pairs_line("DistilBERT", distil),
