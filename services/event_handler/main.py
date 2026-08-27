@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2
 import numpy as np
 from kafka import KafkaConsumer, KafkaProducer
+from typing import Any
 
 from video_helper import decode_clip_frames, extract_clip_frames_b64, motion_centered_frames_b64
 from audio_helper import extract_clip_audio_f32
@@ -52,8 +53,17 @@ NPU_XCLIP_URL = os.environ.get("NPU_XCLIP_URL", CONFIG.get("npu", "xclip_url"))
 NPU_YAMNET_URL = os.environ.get("NPU_YAMNET_URL", CONFIG.get("npu", "yamnet_url"))
 NPU_WHISPER_URL = os.environ.get("NPU_WHISPER_URL", CONFIG.get("npu", "whisper_url"))
 NPU_INTERNVL_URL = os.environ.get("NPU_INTERNVL_URL", CONFIG.get("npu", "internvl_url"))
+NPU_FUSION_URL = os.environ.get(
+    "NPU_FUSION_URL",
+    CONFIG.get("npu", "fusion_url", fallback="http://host.docker.internal:8084/infer/fusion"),
+)
+NPU_AGGREGATOR_URL = os.environ.get(
+    "NPU_AGGREGATOR_URL",
+    CONFIG.get("npu", "aggregator_url", fallback="http://host.docker.internal:8084/infer/aggregator"),
+)
 DEFAULT_INTERNVL_PROMPT = "Describe what is happening in this image in one sentence."
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
+AGGREGATOR_REQUEST_TIMEOUT = float(os.environ.get("AGGREGATOR_REQUEST_TIMEOUT", NPU_REQUEST_TIMEOUT))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
 CAMERA_UNATTENDED_VERDICT_URL = os.environ.get(
     "CAMERA_UNATTENDED_VERDICT_URL", CONFIG.get("camera", "unattended_verdict_url")
@@ -1264,6 +1274,153 @@ def _event_confidence(primary_visual, videomae_result, xclip_result, yamnet_resu
     return max(0.0, min(1.0, max(scores)))
 
 
+def _clean_summary_text(value):
+    return " ".join(str(value or "").split())
+
+
+def _collect_yoloe_pairs(result, limit=8):
+    if not isinstance(result, dict):
+        return []
+
+    detections = []
+    outputs = result.get("outputs")
+    if isinstance(outputs, dict) and isinstance(outputs.get("detections"), list):
+        detections.extend(outputs["detections"])
+
+    frames = result.get("frames")
+    if isinstance(frames, list):
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            frame_outputs = frame.get("outputs")
+            if isinstance(frame_outputs, dict) and isinstance(frame_outputs.get("detections"), list):
+                detections.extend(frame_outputs["detections"])
+
+    detections = [d for d in detections if isinstance(d, dict)]
+    detections.sort(key=lambda item: float(item.get("confidence") or 0.0), reverse=True)
+    pairs = []
+    for item in detections[:limit]:
+        label = str(item.get("class_name") or item.get("class") or item.get("label") or "unknown")
+        try:
+            score = float(item.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        pairs.append({"label": label, "score": score})
+    return pairs
+
+
+def _collect_videomae_pairs(videomae_result, limit=5):
+    predictions = ((videomae_result or {}).get("outputs") or {}).get("predictions") or []
+    pairs = []
+    for item in predictions[:limit]:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "unknown")
+        try:
+            score = float(item.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        pairs.append({"label": label, "score": score})
+    return pairs
+
+
+def _collect_xclip_pairs(xclip_result, limit=1):
+    outputs = (xclip_result or {}).get("outputs") or {}
+    scores = outputs.get("scores") or {}
+    if not isinstance(scores, dict) or not scores:
+        return []
+    ranked = sorted(scores.items(), key=lambda item: float(item[1] or 0.0), reverse=True)
+    pairs = []
+    for label, score in ranked[:limit]:
+        try:
+            s = float(score or 0.0)
+        except (TypeError, ValueError):
+            s = 0.0
+        pairs.append({"label": str(label), "score": s})
+    return pairs
+
+
+def _collect_yamnet_pairs(yamnet_result, limit=5):
+    detections = (yamnet_result or {}).get("detections") or []
+    pairs = []
+    for item in detections[:limit]:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("class_name") or item.get("category") or "unknown"
+        try:
+            score = float(item.get("confidence", item.get("score", 0.0)) or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        pairs.append({"label": str(label), "score": score})
+    return pairs
+
+
+def _collect_distilbert_pairs(whisper_result):
+    classification = (whisper_result or {}).get("classification") or {}
+    label = classification.get("label")
+    confidence = classification.get("confidence")
+    if label is None or confidence is None:
+        return []
+    try:
+        return [{"label": str(label), "score": float(confidence)}]
+    except (TypeError, ValueError):
+        return []
+
+
+def build_aggregator_raw_model_output(
+    internvl_result,
+    primary_visual_result,
+    videomae_result,
+    xclip_result,
+    yamnet_result,
+    whisper_result,
+    fusion_result=None,
+):
+    """Build a structured JSON-ready dict of per-model outputs for the aggregator.
+
+    Previously this function returned a single concatenated text blob. To send
+    structured data to `npu_handler`, return a dict where each model's outputs
+    are represented as simple primitives or lists. The NPU side will convert
+    this back into the text form expected by the summarizer if necessary.
+    """
+    internvl_text = _clean_summary_text(((internvl_result or {}).get("outputs") or {}).get("text"))
+    whisper_text = _clean_summary_text((whisper_result or {}).get("transcript"))
+
+    return {
+        "internvl_text": internvl_text,
+        "yoloe_pairs": _collect_yoloe_pairs(primary_visual_result),
+        "yolo_dino_pairs": _collect_yoloe_pairs(fusion_result),
+        "videomae_pairs": _collect_videomae_pairs(videomae_result),
+        "xclip_pairs": _collect_xclip_pairs(xclip_result),
+        "yamnet_pairs": _collect_yamnet_pairs(yamnet_result),
+        "whisper_transcript": whisper_text,
+        "distilbert_pairs": _collect_distilbert_pairs(whisper_result),
+    }
+
+
+def call_aggregator_summary(raw_model_output: Any):
+    try:
+        payload = json.dumps({"raw_model_output": raw_model_output}).encode("utf-8")
+        publish_activity("out", target="npu_handler", engine="aggregator", kind="summary", bytes=len(payload))
+        request = urllib.request.Request(
+            NPU_AGGREGATOR_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=AGGREGATOR_REQUEST_TIMEOUT) as response:
+            result = json.loads(response.read())
+            publish_activity(
+                "in", source="npu_handler", engine="aggregator", kind="summary",
+                mode=result.get("mode"), latency_ms=result.get("latency_ms"), status=result.get("status"),
+            )
+            return result
+    except Exception as exc:
+        publish_activity("in", source="npu_handler", engine="aggregator", kind="summary", error=str(exc))
+        print(f"[event_handler] Failed to send to NPU (aggregator): {exc}")
+        return {"status": "error", "mode": "aggregator", "summary": None, "message": str(exc)}
+
+
 def npu_worker():
     while not _shutdown_event.is_set():
         item = pop_best_buffered()
@@ -1290,6 +1447,18 @@ def npu_worker():
                 if overlay_frames:
                     send_overlay_clip_to_camera(overlay_frames)
                     publish_activity("out", target="camera", kind=kind, frames=len(overlay_frames))
+
+        # DINOv3-YOLO fusion detector -- runs right after yoloe on the same
+        # input so its detections join the event evidence. Clips are sent
+        # motion-centered (like videomae/xclip) to cap the per-frame DINOv3
+        # NPU passes rather than running every decoded frame.
+        fusion_result = send_to_npu(
+            data, kind=kind, url=NPU_FUSION_URL, engine="fusion",
+            motion_centered=(kind == "clip"),
+        )
+        if fusion_result is not None:
+            print(f"[event_handler] fusion result: mode={fusion_result.get('mode')} "
+                  f"detections={[p['label'] for p in _collect_yoloe_pairs(fusion_result)]}")
 
         videomae_result = xclip_result = yamnet_result = None
         fusion_verdict = None
@@ -1374,6 +1543,7 @@ def npu_worker():
             model_outputs = {
                 "internvl": _without_binary_media(internvl_result),
                 "primary_visual": _without_binary_media(result),
+                "yolo_dino": _without_binary_media(fusion_result),
                 "videomae": _without_binary_media(videomae_result),
                 "xclip": _without_binary_media(xclip_result),
                 "yamnet": _without_binary_media(yamnet_result),
@@ -1391,6 +1561,19 @@ def npu_worker():
                 print(f"[event_handler] failed to extract events.detected frame_b64: {exc}")
                 frame_b64 = None
 
+            raw_model_output = build_aggregator_raw_model_output(
+                internvl_result=internvl_result,
+                primary_visual_result=result,
+                videomae_result=videomae_result,
+                xclip_result=xclip_result,
+                yamnet_result=yamnet_result,
+                whisper_result=whisper_result,
+                fusion_result=fusion_result,
+            )
+            summary_result = call_aggregator_summary(raw_model_output)
+
+
+            # Add the event summary to the event payload 
             event_payload = {
                 "ts": time.time(),
                 "kind": kind,
@@ -1444,6 +1627,7 @@ def npu_worker():
                 # events.detected fields above remain in the requested shape.
                 "primary_visual": primary_visual,
                 "model_outputs": model_outputs,
+                "event_summary": summary_result.get("summary") if isinstance(summary_result, dict) else None,
             }
             publish_to_kafka(
                 Handler.producer,

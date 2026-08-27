@@ -58,6 +58,7 @@ from yoloe import YOLOEEngine
 from xclip_engine import XClipEngine
 from videomae_engine import VideoMAECpuEngine
 from fusion_engine import FusionEngine
+from aggregator import AggregatorEngine
 from config_loader import CONFIG
 
 from collections import deque
@@ -169,6 +170,19 @@ DISTILBERT_MODEL_PATH = os.environ.get("DISTILBERT_MODEL_PATH", str(BASE_DIR / "
 DISTILBERT_MAX_LENGTH = int(os.environ.get("DISTILBERT_MAX_LENGTH", "128"))
 DISTILBERT_ALERT_THRESHOLD = float(os.environ.get("DISTILBERT_ALERT_THRESHOLD", "0.80"))
 DISTILBERT_DEVICE = os.environ.get("DISTILBERT_DEVICE")
+
+_aggregator_cfg = CONFIG["aggregator"] if CONFIG.has_section("aggregator") else {}
+AGGREGATOR_MODEL_PATH = os.environ.get(
+    "AGGREGATOR_MODEL_PATH",
+    _resolve(_aggregator_cfg.get("model_path", "models/aggregator")),
+)
+AGGREGATOR_TARGET = os.environ.get("AGGREGATOR_TARGET", _aggregator_cfg.get("target", "ip"))
+AGGREGATOR_DEVICE = os.environ.get("AGGREGATOR_DEVICE", _aggregator_cfg.get("device", "sakura2"))
+AGGREGATOR_DEVICE_IDS = os.environ.get("AGGREGATOR_DEVICE_IDS", _aggregator_cfg.get("device_ids"))
+AGGREGATOR_FLAGS = os.environ.get(
+    "AGGREGATOR_FLAGS",
+    _aggregator_cfg.get("model_flags", "max_new_tokens=350,temperature=0.2,do_sample=0,template=1"),
+)
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
@@ -1626,6 +1640,14 @@ whisper_engine = WhisperEngine(
     alert_threshold=DISTILBERT_ALERT_THRESHOLD,
 )
 
+aggregator_engine = AggregatorEngine(
+    model_path=AGGREGATOR_MODEL_PATH,
+    target=AGGREGATOR_TARGET,
+    device=AGGREGATOR_DEVICE,
+    device_ids=parse_device_ids(AGGREGATOR_DEVICE_IDS),
+    model_flags=AGGREGATOR_FLAGS,
+)
+
 # YAMNet's live loop hands the mic over to Whisper on speech detection (see
 # YamnetEngine._run_whisper_handoff) rather than both engines opening their
 # own mic stream at once -- Whisper is started/stopped on demand, not here.
@@ -1978,9 +2000,138 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _format_percentage(self, confidence):
+        try:
+            return f"{round(float(confidence) * 100)}%"
+        except Exception:
+            return None
+
+    def _format_pairs_line(self, prefix, pairs):
+        norm = self._normalize_pairs(pairs)
+        if not norm:
+            return f"{prefix}:No output available for this event."
+        parts = []
+        for label, confidence in norm:
+            pct = self._format_percentage(confidence)
+            parts.append(f"{label} ({pct})" if pct is not None else str(label))
+        return f"{prefix}:{', '.join(parts)}"
+
+    def _normalize_pairs(self, pairs):
+        """Normalize various pair representations into list of (label, score).
+
+        Accepts:
+        - list of dicts: {"label": ..., "score": ...} or {"class_name": ..., "confidence": ...}
+        - list of lists/tuples: [label, score]
+        - legacy tuples
+        """
+        result = []
+        if not pairs:
+            return result
+        if isinstance(pairs, dict):
+            # unexpected dict at top-level, skip
+            return result
+        for item in pairs:
+            if isinstance(item, dict):
+                label = item.get("label") or item.get("class_name") or item.get("category") or item.get("name")
+                score = item.get("score", item.get("confidence", item.get("value")))
+                if label is None:
+                    continue
+                try:
+                    s = float(score or 0.0)
+                except (TypeError, ValueError):
+                    s = 0.0
+                result.append((str(label), s))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                label = item[0]
+                score = item[1]
+                try:
+                    s = float(score or 0.0)
+                except (TypeError, ValueError):
+                    s = 0.0
+                result.append((str(label), s))
+            else:
+                # skip unknown formats
+                continue
+        return result
+
+    def _convert_raw_model_output_to_text(self, raw):
+        """Convert structured `raw_model_output` (dict) into the text blob
+        expected by the aggregator summarizer. Accepts the JSON shape sent by
+        `event_handler.build_aggregator_raw_model_output`.
+        """
+        if not isinstance(raw, dict):
+            return str(raw or "")
+
+        internvl_text = (raw.get("internvl_text") or (raw.get("internvl") or {}).get("text") or "").strip()
+        whisper_text = (raw.get("whisper_transcript") or (raw.get("whisper") or {}).get("transcript") or "").strip()
+        yoloe = raw.get("yoloe_pairs") or raw.get("yoloe") or []
+        yolo_dino = raw.get("yolo_dino_pairs") or raw.get("yolo_dino") or []
+        videomae = raw.get("videomae_pairs") or raw.get("videomae") or []
+        xclip = raw.get("xclip_pairs") or raw.get("xclip") or []
+        yamnet = raw.get("yamnet_pairs") or raw.get("yamnet") or []
+        distil = raw.get("distilbert_pairs") or raw.get("distilbert") or []
+
+        lines = [
+            f"InternVL3:{internvl_text}" if internvl_text else "InternVL3:No output available for this event.",
+            self._format_pairs_line("YOLOE", yoloe),
+            self._format_pairs_line("VideoMAE", videomae),
+            self._format_pairs_line("X-CLIP", xclip),
+            self._format_pairs_line("YOLO-DINO", yolo_dino),
+            self._format_pairs_line("YAMNet", yamnet),
+            f"Whisper:{whisper_text}" if whisper_text else "Whisper:No output available for this event.",
+            self._format_pairs_line("DistilBERT", distil),
+        ]
+        return "\n".join(lines)
+
+    def _handle_aggregator_summary(self):
+        """POST /infer/aggregator {"raw_model_output": "...", ...}
+
+        Converts collated event evidence text into the normalized event prompt
+        and runs the local summarizer model.
+        """
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            payload = json.loads(self.rfile.read(length))
+            raw_model_output = payload.get("raw_model_output")
+            # Accept either the legacy text blob or the new structured JSON dict.
+            if isinstance(raw_model_output, dict):
+                raw_model_output = self._convert_raw_model_output_to_text(raw_model_output)
+            else:
+                raw_model_output = str(raw_model_output or "").strip()
+
+            if not raw_model_output:
+                raise ValueError("'raw_model_output' must be a non-empty string or non-empty dict")
+
+            start = time.time()
+            result = aggregator_engine.summarize(
+                raw_model_output=raw_model_output,
+                model_flags=payload.get("model_flags"),
+                event_instruction=payload.get("event_instruction"),
+            )
+            latency_ms = (time.time() - start) * 1000
+
+            response = {"mode": "aggregator", **result, "latency_ms": latency_ms}
+            status_code = 200 if result.get("status") in ("success", "fallback") else 400
+            set_status("running", last_infer_at=time.time(), latency_ms=latency_ms)
+        except Exception as exc:
+            set_status("degraded", reason=str(exc))
+            response = {"status": "error", "mode": "aggregator", "message": str(exc)}
+            status_code = 400
+
+        body = json.dumps(response).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         if self.path == "/models/yoloe":
             self._handle_yoloe_upload()
+            return
+
+        if self.path == "/infer/aggregator":
+            self._handle_aggregator_summary()
             return
 
         if self.path == "/infer/whisper":
@@ -2095,6 +2246,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     loaded = {path: engine.is_loaded for path, engine in engines.items()}
     loaded.update({path: engine.is_loaded for path, engine in live_engines.items()})
+    loaded["/infer/aggregator"] = aggregator_engine.is_loaded
     set_status("running", models_loaded=loaded)
 
     threading.Thread(target=yoloe_model_consumer, daemon=True).start()
@@ -2110,7 +2262,7 @@ def main():
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
         "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, POST /infer/yoloe, "
-        "POST /infer/xclip, POST /infer/fusion, POST /infer/yamnet, POST /models/yoloe, "
+        "POST /infer/xclip, POST /infer/fusion, POST /infer/yamnet, POST /infer/aggregator, POST /models/yoloe, "
         "GET /audio/yamnet, GET /audio/whisper)"
     )
     server.serve_forever()
