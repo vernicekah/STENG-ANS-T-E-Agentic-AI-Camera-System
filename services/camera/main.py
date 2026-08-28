@@ -475,7 +475,9 @@ def mux_test_clip_audio(video_path, duration_sec):
                 "-stream_loop", "-1", "-ss", str(start_sec), "-i", TEST_VIDEO_PATH,
                 "-t", str(duration_sec),
                 "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy", "-c:a", "aac", "-shortest",
+                # downmix to mono: the native aac encoder rejects 5.1/6-channel
+                # layouts (some test clips have them), and YAMNet wants mono anyway
+                "-c:v", "copy", "-c:a", "aac", "-ac", "1", "-shortest",
                 tmp_path,
             ],
             capture_output=True, timeout=30,
