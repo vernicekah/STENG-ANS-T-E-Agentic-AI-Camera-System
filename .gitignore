@@ -13,3 +13,4 @@ services/npu_handler/models.zip
 services/camera/models/
 
 services/npu_handler/vendor/
+*.part

@@ -64,9 +64,25 @@ class XClipEngine:
             f"XClipEngine requires a clip; send {{'frames_b64': [...]}} instead of 'image_b64'"
         )
 
-    def infer_clip(self, frames_bgr: list, **kwargs) -> dict:
+    def infer_clip(self, frames_bgr: list, prompts: dict | None = None, **kwargs) -> dict:
         if not frames_bgr:
             raise ValueError("empty clip")
+
+        # Management Console can provide a fresh action -> description map on
+        # every request.  Do not mutate the engine's startup defaults: using
+        # the request-local map makes add/edit/delete take effect immediately
+        # and keeps concurrent calls independent.
+        active_prompts = prompts if prompts is not None else self.prompts
+        if not isinstance(active_prompts, dict) or not active_prompts:
+            raise ValueError("xclip prompts must be a non-empty action -> description object")
+        active_prompts = {
+            str(label).strip(): str(description).strip()
+            for label, description in active_prompts.items()
+            if str(label).strip() and str(description).strip()
+        }
+        if not active_prompts:
+            raise ValueError("xclip prompts must contain at least one action")
+        active_labels = list(active_prompts.keys())
 
         if not self.is_loaded:
             mean_bgr = frames_bgr[-1].mean(axis=(0, 1)).tolist()
@@ -80,14 +96,14 @@ class XClipEngine:
         rgb = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in sampled]
 
         inputs = self.processor(
-            text=list(self.prompts.values()), videos=[rgb], return_tensors="pt", padding=True
+            text=list(active_prompts.values()), videos=[rgb], return_tensors="pt", padding=True
         )
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
         with torch.no_grad():
             probs = self.model(**inputs).logits_per_video.softmax(dim=1)[0]
 
-        scores = {label: float(p) for label, p in zip(self.labels, probs)}
+        scores = {label: float(p) for label, p in zip(active_labels, probs)}
         top_label = max(scores, key=scores.get)
 
         return {"mode": "xclip", "outputs": {"label": top_label, "scores": scores}}
