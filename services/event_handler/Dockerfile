@@ -13,7 +13,7 @@ RUN sed -i 's/^hosts:.*/hosts:          files mdns4_minimal [NOTFOUND=return] dn
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py video_helper.py audio_helper.py severity.py ppe_tracking.py action_fusion.py config_loader.py config.cfg ./
+COPY main.py video_helper.py audio_helper.py severity.py ppe_tracking.py action_fusion.py intern_alert.py config_loader.py config.cfg ./
 
 EXPOSE 8082
 CMD ["python", "main.py"]

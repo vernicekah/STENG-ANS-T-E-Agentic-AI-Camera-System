@@ -12,14 +12,22 @@ before/after numbers, no separate write-up exists yet.
 Camera fires one motion-centered clip every CLIP_DURATION_SEC (see
 services/camera/config.cfg) continuously, forever -- there's no "whole
 clip" to normalize a fraction against like the offline action_pipeline_eval
-chunking did. Instead this keeps a trailing window of the last WINDOW
-clips' results per camera and recomputes the verdict after every new one.
-The holdout set's clips are independent (not a real temporal sequence), so
-its window-level gates were derived by bootstrapping: repeatedly sampling
+chunking did. This can keep a trailing window of the last WINDOW clips'
+results per camera and recompute the verdict after every new one; the
+holdout set's clips are independent (not a real temporal sequence), so its
+window-level gates were derived by bootstrapping: repeatedly sampling
 WINDOW clips from a class (with replacement if needed) to approximate what
 a real trailing window would look like if that many same-class events
 happened in a row, then sweeping frac/score(or margin) thresholds for the
 tightest combo holding false-positive rate <= 2% against everything else.
+
+WINDOW defaults to 1 -- each verdict is decided purely from the current
+clip, no temporal smoothing. With WINDOW == 1 the per-class `frac` gates
+degenerate to a boolean ("did this clip's top-1 land on the class"), so
+only the score/margin gates and the MIN_SCORE floor still bite, and the
+<=2% FPR the bootstrap targeted no longer holds -- a single noisy clip can
+now carry a verdict. Set ACTION_FUSION_WINDOW > 1 to restore the trailing
+window (6 ~= 30s at the default 5s/clip) and its calibrated behaviour.
 
 Usage (from npu_worker, after both engine calls for kind=="clip"):
 
@@ -50,9 +58,13 @@ Calibration status per class (see EQUIV / XC_GATES / VM_GATES / TRUST_VM):
     nothing else clears its gate/threshold, i.e. by absence, not by vote.
 """
 
+import os
 from collections import deque
 
-WINDOW = 6  # trailing clips kept per camera (~30s at the default 5s/clip)
+# Trailing clips kept per camera. 1 (default) = decide each verdict from the
+# current clip alone, no temporal smoothing. Raise via ACTION_FUSION_WINDOW
+# (6 ~= 30s at the default 5s/clip) to restore the bootstrapped window gates.
+WINDOW = max(1, int(os.environ.get("ACTION_FUSION_WINDOW", "1")))
 
 # Collapse both engines' label vocabularies onto one taxonomy so their
 # per-class shares can be combined -- videomae's 8-class checkpoint and
@@ -148,8 +160,8 @@ class ActionFusion:
         self._window = deque(maxlen=window)
 
     def update(self, videomae_result, xclip_result):
-        """Feed this clip's engine results in, return the fused verdict for
-        the trailing window (including this clip).
+        """Feed this clip's engine results in, return the fused verdict over
+        the trailing window (which is just this clip when WINDOW == 1).
         """
         vm_label, vm_score = _top_prediction(videomae_result)
         xc_label, xc_score = _top_prediction(xclip_result)

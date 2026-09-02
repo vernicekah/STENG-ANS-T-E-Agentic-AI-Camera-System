@@ -1,0 +1,16 @@
+# Local single-box bring-up: the dashboard stack
+# (../STENG-ANS-T-E-Agentic-AI-Dashboard) is running on THIS host instead of
+# the dedicated dashboard box, so point dashboard.local at the host gateway.
+# Kafka (9092), the dashboard API (80), and MediaMTX (8554) are all published
+# on the host by that stack, and host-gateway routes container traffic to
+# them. Delete this file to go back to the real dashboard host / mDNS.
+services:
+  camera:
+    extra_hosts:
+      - "dashboard.local:host-gateway"
+  event_handler:
+    extra_hosts:
+      - "dashboard.local:host-gateway"
+  ai_agent:
+    extra_hosts:
+      - "dashboard.local:host-gateway"

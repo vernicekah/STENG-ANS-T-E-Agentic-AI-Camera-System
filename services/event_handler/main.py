@@ -17,7 +17,8 @@ from video_helper import decode_clip_frames, extract_clip_frames_b64, motion_cen
 from audio_helper import extract_clip_audio_f32
 from ppe_tracking import track_frames, track_violations
 import severity
-from action_fusion import get_fusion
+from action_fusion import EQUIV as FUSION_EQUIV, get_fusion
+from intern_alert import classify_internvl_text
 from config_loader import CONFIG
 
 CAMERA_TOPIC = os.environ.get("CAMERA_TOPIC", CONFIG.get("kafka", "camera_topic"))
@@ -75,6 +76,15 @@ MAX_KAFKA_MESSAGE_BYTES = int(os.environ.get("MAX_KAFKA_MESSAGE_BYTES", 20 * 102
 PUBLISH_RAW_MEDIA_TO_KAFKA = os.environ.get(
     "PUBLISH_RAW_MEDIA_TO_KAFKA", "true"
 ).lower() in {"1", "true", "yes", "on"}
+# npu_worker only runs yoloe while reviewing recorded footage in the
+# construction domain -- i.e. buffer mode "scored" AND the active domain is
+# "construction" (see yoloe_enabled_for_current_state()). In "single" (live
+# webcam) mode yoloe never runs, and in "scored" mode for any other domain it
+# never runs either. Skipping the yoloe call also skips everything downstream
+# of it: PPE warnings (raise_ppe_warning), weapon alerts (raise_weapon_alert),
+# the annotated overlay clip pushed back to the camera, and the yoloe
+# detections in the event's primary_visual / aggregator evidence.
+YOLOE_DOMAIN = os.environ.get("YOLOE_DOMAIN", "construction").strip().lower()
 # npu_worker processes one item at a time (yoloe, then for clips also
 # videomae/xclip/yamnet sequentially -- see npu_worker()) at ~40s/item, while
 # camera posts roughly every 5s -- so ~8 items arrive per drain cycle
@@ -233,6 +243,20 @@ def get_management_config() -> dict:
 def get_active_yoloe_classes():
     managed = get_management_config().get("yoloe_items")
     return managed or get_domain_config().get("yoloe_classes")
+
+
+def yoloe_enabled_for_current_state():
+    """yoloe (and everything gated on its detections -- PPE warnings, weapon
+    alerts, the overlay clip pushed to the camera, yoloe evidence in the
+    event/aggregator) runs only while reviewing recorded test footage in the
+    construction domain: buffer mode "scored" AND the active domain is
+    YOLOE_DOMAIN ("construction"). In live ("single") mode it never runs; in
+    "scored" mode for any other domain it never runs.
+    """
+    if get_buffer_mode() != "scored":
+        return False
+    domain = str(get_domain_config().get("domain") or "").strip().lower()
+    return domain == YOLOE_DOMAIN
 
 
 def get_active_xclip_prompts():
@@ -922,7 +946,7 @@ def send_unattended_verdict_to_camera(key, verdict, timeout=5):
         print(f"[event_handler] Failed to send unattended verdict to camera: {exc}")
 
 
-SEVERE_ALERT_COOLDOWN_SEC = float(os.environ.get("SEVERE_ALERT_COOLDOWN_SEC", "30"))
+SEVERE_ALERT_COOLDOWN_SEC = float(os.environ.get("SEVERE_ALERT_COOLDOWN_SEC", "15"))
 _severe_alert_lock = threading.Lock()
 _severe_alert_last_ts = 0.0
 
@@ -943,12 +967,18 @@ def _severe_alert_allowed(now=None):
         return True
 
 
-def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=False):
+def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=False, event_ts=None, fusion_verdict=None):
     """Run severity.check_severity() over this clip's videomae+xclip results
     and publish anything at warning/alert level to ALERTS_TOPIC immediately
-    -- independent of determine_event_type(), which only publishes
-    videomae's *or* xclip's winning label to events.detected, so a
-    severity-worthy label from the losing engine wouldn't otherwise surface.
+    -- independent of determine_event_type(), which publishes a single
+    fused label to events.detected, so a severity-worthy label from an
+    engine that lost the fusion wouldn't otherwise surface.
+
+    `fusion_verdict`: when the calibrated ActionFusion verdict for this clip
+    is "normal", no severity alert is raised at all -- fusion is authoritative
+    for clips, so a lone videomae/xclip raw argmax (e.g. a spurious "fall")
+    must not page anyone. The clip is still recorded to events.detected as a
+    "normal" event by determine_event_type().
 
     `already_alerted`: True if raise_yamnet_alert already published an
     alert-level entry for this same clip. Suppresses only this call's own
@@ -956,7 +986,18 @@ def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=F
     so one clip with both a P1 sound and an alert-worthy video verdict --
     likely the same incident -- doesn't produce two alert-level Kafka
     messages. Scoped to this one clip; the next clip is unaffected.
+
+    `event_ts`: the shared per-clip timestamp also stamped on this clip's
+    events.detected record. The dashboard has no event_id on alerts.severity
+    and correlates the two purely by producer ts within a ~3s window
+    (repository.apply_severity_alert), so a fresh time.time() here -- seconds
+    before events.detected is published, after the aggregator summary runs --
+    would fall outside that window and the alert would be dropped.
     """
+    if event_ts is None:
+        event_ts = time.time()
+    if fusion_verdict and fusion_verdict.get("predicted_class") == "normal":
+        return
     verdict = severity.check_severity(videomae_result, xclip_result)
     if verdict["level"] is None:
         return
@@ -981,7 +1022,7 @@ def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=F
         xclip_confidence=verdict["xclip_confidence"],
     )
     alert_payload = {
-        "ts": time.time(),
+        "ts": event_ts,
         "kind": kind,
         "level": verdict["level"],
         "source": "severity",
@@ -992,13 +1033,13 @@ def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=F
     publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
 
 
-def raise_yamnet_alert(kind, yamnet_result, whisper_result=None):
+def raise_yamnet_alert(kind, yamnet_result, whisper_result=None, event_ts=None):
     """Publish to ALERTS_TOPIC when this clip's yamnet_clip result flagged a
     P1 (highest-priority) sound class -- e.g. a gunshot or scream -- same
     immediate-publish reasoning as raise_severity_alerts/raise_ppe_warning:
     determine_event_type() only surfaces yamnet's audio:<category> label
-    when videomae/xclip had no verdict at all, so a P1 sound alongside a
-    winning video label would otherwise never reach ALERTS_TOPIC.
+    when the video verdict came back "normal", so a P1 sound alongside a
+    non-normal video label would otherwise never reach ALERTS_TOPIC.
 
     Attaches whisper_result's transcript/classification when present (i.e.
     yamnet also flagged call_whisper and Whisper ran), so an operator gets
@@ -1013,7 +1054,11 @@ def raise_yamnet_alert(kind, yamnet_result, whisper_result=None):
     caller can pass that along to raise_severity_alerts (as
     `already_alerted`) to suppress a second alert-level publish for the
     same clip; False if nothing was published.
+
+    `event_ts`: shared per-clip timestamp -- see raise_severity_alerts.
     """
+    if event_ts is None:
+        event_ts = time.time()
     if not isinstance(yamnet_result, dict) or not yamnet_result.get("high_priority_detected"):
         return False
 
@@ -1026,7 +1071,7 @@ def raise_yamnet_alert(kind, yamnet_result, whisper_result=None):
 
     print(f"[event_handler] severity alert: yamnet high-priority detections={[d.get('class_name') for d in detections]}")
     alert_payload = {
-        "ts": time.time(),
+        "ts": event_ts,
         "kind": kind,
         "level": "alert",
         "source": "yamnet",
@@ -1107,10 +1152,13 @@ def _frame_ppe_violations(detections):
     return violations
 
 
-def raise_ppe_warning(kind, yoloe_result):
+def raise_ppe_warning(kind, yoloe_result, event_ts=None):
     """Check this frame/clip's yoloe detections for PPE non-compliance and
     publish a warning to ALERTS_TOPIC for violations not already flagged
-    recently. Requires "helmet"/"vest" in npu_handler's yoloe classes (see
+    recently. Only reached when yoloe ran -- npu_worker limits that to
+    recorded-footage review (buffer mode "scored" + construction domain, see
+    yoloe_enabled_for_current_state()). Requires "helmet"/"vest" in
+    npu_handler's yoloe classes (see
     YOLOE_CLASSES in npu_handler/config.cfg) -- without them, yoloe never
     detects either and every person comes back missing both.
 
@@ -1122,7 +1170,11 @@ def raise_ppe_warning(kind, yoloe_result):
       - across separate frames/clips: _dedupe_ppe_violations() suppresses
         re-warning about a violation in roughly the same spot within
         PPE_COOLDOWN_SEC.
+
+    `event_ts`: shared per-clip timestamp -- see raise_severity_alerts.
     """
+    if event_ts is None:
+        event_ts = time.time()
     if not yoloe_result:
         return
 
@@ -1145,7 +1197,7 @@ def raise_ppe_warning(kind, yoloe_result):
     print(f"[event_handler] severity warning: ppe violations={len(violations)} (post-dedupe)")
     publish_activity("out", target="alerts", kind=kind, level="warning", source="ppe", violation_count=len(violations))
     alert_payload = {
-        "ts": time.time(),
+        "ts": event_ts,
         "kind": kind,
         "level": "warning",
         "source": "ppe",
@@ -1154,39 +1206,290 @@ def raise_ppe_warning(kind, yoloe_result):
     publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
 
 
+# how long a weapon flagged at roughly the same spot stays suppressed before
+# it's allowed to re-alert -- mirrors the PPE dedupe (_dedupe_ppe_violations),
+# keyed on the same bbox-center grid (_ppe_grid_key). Shorter than
+# PPE_COOLDOWN_SEC: a weapon lingering in frame is worth re-surfacing sooner
+# than a missing helmet.
+WEAPON_COOLDOWN_SEC = float(os.environ.get("WEAPON_COOLDOWN_SEC", 60))
+
+_weapon_last_flagged = {}  # (grid_x, grid_y) -> last-flagged ts; only touched by npu_worker's thread, no lock needed
+
+
+def _dedupe_weapon_detections(weapons, now):
+    """Drop weapon detections whose bbox center falls in a grid cell already
+    flagged within the last WEAPON_COOLDOWN_SEC, so the same weapon held in
+    view across successive processed clips doesn't re-page every time.
+    Detections with no bbox share one fallback key rather than each slipping
+    past the dedupe.
+    """
+    stale_before = now - 2 * WEAPON_COOLDOWN_SEC
+    for key in [k for k, ts in _weapon_last_flagged.items() if ts < stale_before]:
+        del _weapon_last_flagged[key]
+
+    kept = []
+    for weapon in weapons:
+        bbox = weapon.get("bbox")
+        key = _ppe_grid_key(bbox) if bbox else ("nobbox", "nobbox")
+        last_ts = _weapon_last_flagged.get(key)
+        if last_ts is not None and now - last_ts < WEAPON_COOLDOWN_SEC:
+            continue
+        _weapon_last_flagged[key] = now
+        kept.append(weapon)
+    return kept
+
+
+def raise_weapon_alert(kind, yoloe_result, event_ts=None):
+    """Publish a warning to ALERTS_TOPIC when this frame/clip's yoloe
+    detections include a visible weapon (knife/gun -- see
+    severity.check_weapons / WEAPON_ALIASES).
+
+    Same immediate-publish reasoning as raise_ppe_warning: determine_event_type()
+    publishes a single fused action label to events.detected and never
+    surfaces a yoloe object class, so a weapon in frame would otherwise never
+    reach ALERTS_TOPIC. Kept at "warning" level (not "alert"), consistent
+    with this codebase treating weapon-related events -- e.g. videomae's
+    "shoot" -- as warn-not-page.
+
+    Requires a weapon class in npu_handler's yoloe classes; yoloe.DEFAULT_CLASSES
+    and config.cfg's [yoloe] classes already include "knife"/"gun". Deduped
+    per bbox-center grid cell within WEAPON_COOLDOWN_SEC.
+
+    `event_ts`: shared per-clip timestamp -- see raise_severity_alerts.
+    """
+    if event_ts is None:
+        event_ts = time.time()
+    if not yoloe_result:
+        return
+
+    verdict = severity.check_weapons(yoloe_result)
+    if not verdict["detected"]:
+        return
+
+    weapons = _dedupe_weapon_detections(verdict["weapons"], time.time())
+    if not weapons:
+        return
+
+    classes = sorted({w["class_name"] for w in weapons})
+    print(f"[event_handler] severity warning: weapon detected classes={classes} count={len(weapons)}")
+    publish_activity("out", target="alerts", kind=kind, level="warning", source="weapon", weapon_count=len(weapons))
+    alert_payload = {
+        "ts": event_ts,
+        "kind": kind,
+        "level": "warning",
+        "source": "weapon",
+        "weapon_classes": classes,
+        "weapons": weapons,
+    }
+    publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
+
+
+# Severity level published to alerts.severity per InternVL-derived event_type
+# (see raise_internvl_alert). "fall" stays at "warning" -- a one-frame VLM
+# read of someone on the ground is worth a look but not a page on its own,
+# matching severity.VIDEOMAE_WARNING_LABELS putting "fall" below "alert"
+# until two engines agree. A visible weapon/fight or fire/explosion pages.
+INTERNVL_ALERT_LEVEL = {"fire": "alert", "fight": "alert", "fall": "warning"}
+# Per-event-type re-alert cooldown. Longer than SEVERE_ALERT_COOLDOWN_SEC
+# because a live condition (someone staying down, a fire still burning) sits
+# in view across many processed frames and InternVL will keep describing it.
+# Kept independent of _severe_alert_allowed() so a lingering live-mode
+# InternVL alert never eats the cooldown a real clip's severity alert needs.
+INTERNVL_ALERT_COOLDOWN_SEC = float(os.environ.get("INTERNVL_ALERT_COOLDOWN_SEC", "30"))
+_internvl_alert_last = {}  # event_type -> last-alerted ts; only npu_worker's thread touches it
+
+
+def _internvl_alert_allowed(event_type, now):
+    last_ts = _internvl_alert_last.get(event_type)
+    if last_ts is not None and now - last_ts < INTERNVL_ALERT_COOLDOWN_SEC:
+        return False
+    _internvl_alert_last[event_type] = now
+    return True
+
+
+def raise_internvl_alert(kind, event_type, matched_phrase, internvl_text, event_ts=None):
+    """Publish to ALERTS_TOPIC when InternVL's scene description matched one
+    of intern_alert.PHRASE_GROUPS (fall / weapon->fight / fire).
+
+    Only called by npu_worker while the buffer is in "single" (live) mode --
+    a live webcam frame carries too few frames for the videomae/xclip/
+    action_fusion severity path, so InternVL's caption is the only signal
+    that can surface an obvious emergency in the live view. Same
+    immediate-publish reasoning as raise_weapon_alert/raise_ppe_warning:
+    determine_event_type() would otherwise return None for a single frame
+    and nothing would reach an operator.
+
+    Deduped per event_type within INTERNVL_ALERT_COOLDOWN_SEC.
+
+    Returns True if an alert was published, so npu_worker can promote the
+    same event_type onto events.detected.
+
+    `event_ts`: shared per-item timestamp -- see raise_severity_alerts.
+    """
+    if event_ts is None:
+        event_ts = time.time()
+    if not _internvl_alert_allowed(event_type, time.time()):
+        print(f"[event_handler] internvl alert suppressed by cooldown: event_type={event_type}")
+        return False
+
+    level = INTERNVL_ALERT_LEVEL.get(event_type, "warning")
+    print(
+        f"[event_handler] severity {level}: internvl event_type={event_type} "
+        f"matched={matched_phrase!r}"
+    )
+    publish_activity(
+        "out", target="alerts", kind=kind, level=level, source="internvl",
+        event_type=event_type, matched_phrase=matched_phrase,
+    )
+    alert_payload = {
+        "ts": event_ts,
+        "kind": kind,
+        "level": level,
+        "source": "internvl",
+        "event_type": event_type,
+        "matched_phrase": matched_phrase,
+        "internvl_text": internvl_text,
+    }
+    publish_to_kafka(Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8"))
+    return True
+
+
 _shutdown_event = threading.Event()
 
-def determine_event_type(kind, videomae_result, xclip_result, yamnet_result):
-    """Determine the event type for a clip from the two action-recognition
-    engines' results, falling back to audio when neither has one. videomae is
-    the fine-tuned classifier (closed 8-class vocabulary matching this
-    project's threat prompts) so it wins when it loaded a real model; xclip
-    (zero-shot, no training needed to add/change classes) is next; yamnet
-    (audio) only wins when the clip had no usable video-based verdict at all,
-    e.g. a gunshot or scream just off-camera.
+# A fusion verdict comes back in action_fusion's collapsed taxonomy
+# (fire_explosion/crash/...); events.detected keeps videomae's raw 8-class
+# vocabulary, so map the collapsed class to a representative raw label when
+# this clip's own videomae label can't stand in for it.
+_FUSION_TO_RAW = {
+    "fire_explosion": "explosion",
+    "crash": "roadaccidents",
+    "fight": "fight",
+    "fall": "fall",
+    "run": "run",
+    "shoot": "shoot",
+    "normal": "normal",
+}
 
-    Only clips carry enough frames for either video engine; single frames
-    return None.
-    """
-    if kind != "clip":
+
+def _yamnet_p1_detection(yamnet_result):
+    """This clip's first P1 (highest-priority) YAMNet detection, or None."""
+    if not yamnet_result or yamnet_result.get("mode") != "yamnet_clip":
         return None
-
-    if videomae_result and videomae_result.get("mode") == "videomae":
-        predictions = videomae_result.get("outputs", {}).get("predictions") or []
-        if predictions:
-            return predictions[0]["label"]
-
-    if xclip_result and xclip_result.get("mode") == "xclip":
-        label = xclip_result.get("outputs", {}).get("label")
-        if label:
-            return label
-
-    if yamnet_result and yamnet_result.get("mode") == "yamnet_clip":
-        detections = yamnet_result.get("detections") or []
-        if detections:
-            return f"audio:{detections[0].get('category', detections[0].get('class_name'))}"
-
+    if not yamnet_result.get("high_priority_detected"):
+        return None
+    for detection in yamnet_result.get("detections") or []:
+        if detection.get("priority") == "P1":
+            return detection
     return None
+
+
+def determine_event_type(kind, videomae_result, xclip_result, yamnet_result, fusion_verdict=None):
+    """Decide a clip's event_type from the calibrated ActionFusion verdict
+    (action_fusion.py -- per-class gates + a trailing window, tuned to <=2%
+    FPR on a 617-clip holdout). For clips the fusion verdict is authoritative:
+    if it fired for a class that's the event_type, if it came back "normal"
+    the clip is "normal" -- the individual engines' raw argmax is never
+    consulted (it runs on every clip, so steps 3/4 below are the non-clip /
+    fusion-errored fallback path only).
+
+    Order:
+      1. non-clip -> None (single frames carry too few frames to classify)
+      2. fusion verdict != "normal" -> that class, mapped back to a raw label
+      3. fusion verdict == "normal" but videomae/xclip's raw argmax still
+         flagged something -> type "normal", source "fusion" (published to
+         events.detected so the dashboard keeps the clip + evidence, but no
+         alert -- raise_severity_alerts is gated on the same verdict)
+      4. no fusion verdict at all -> this clip's videomae top label (the
+         engine already collapses anything below its 0.3 alert_threshold to
+         "normal") if not "normal"; then, if videomae produced nothing,
+         this clip's xclip label if not "normal"
+      5. a YAMNet P1 sound (siren/gunshot/scream/alarm) -> "audio:<category>"
+         -- lets an audible emergency escape an otherwise-"normal" verdict
+      6. "normal" if any engine ran, else None
+
+    Returns {"type": str|None, "source": str, "confidence": float|None}.
+    `type` is None only for non-clips and clips where nothing ran; a clip
+    that ran but looks calm still returns "normal" (source "fallback", not
+    published).
+    """
+    none_result = {"type": None, "source": "none", "confidence": None}
+    if kind != "clip":
+        return none_result
+
+    ran_any = False
+
+    vm_predictions = []
+    if videomae_result and videomae_result.get("mode") == "videomae":
+        ran_any = True
+        vm_predictions = videomae_result.get("outputs", {}).get("predictions") or []
+    vm_top_label = vm_predictions[0]["label"] if vm_predictions else None
+    vm_top_score = vm_predictions[0].get("score") if vm_predictions else None
+
+    xc_outputs = (
+        xclip_result.get("outputs", {})
+        if xclip_result and xclip_result.get("mode") == "xclip"
+        else {}
+    )
+    if xc_outputs:
+        ran_any = True
+    xc_label = xc_outputs.get("label")
+    xc_score = xc_outputs.get("scores", {}).get(xc_label) if xc_label else None
+
+    # 1. calibrated fusion verdict
+    if fusion_verdict:
+        ran_any = True
+        predicted = fusion_verdict.get("predicted_class")
+        if predicted and predicted != "normal":
+            if vm_top_label and FUSION_EQUIV.get(str(vm_top_label).lower()) == predicted:
+                raw = vm_top_label  # keep this clip's own (more specific) label
+            else:
+                raw = _FUSION_TO_RAW.get(predicted, predicted)
+            return {
+                "type": raw,
+                "source": "fusion",
+                "confidence": (fusion_verdict.get("scores") or {}).get(predicted),
+            }
+
+        # fusion says "normal" but an individual engine's raw argmax still
+        # flagged something (e.g. xclip's "fall" bias): record the clip so
+        # the dashboard keeps it + its evidence for review, but label it
+        # "normal" and don't alert (raise_severity_alerts is gated the same
+        # way). A fully calm clip (no raw flag) falls through to the
+        # ran_any -> "normal"/fallback path and is not published.
+        if predicted == "normal":
+            raw_flagged = (vm_top_label and vm_top_label != "normal") or (
+                xc_label and str(xc_label).lower() != "normal"
+            )
+            if raw_flagged:
+                return {"type": "normal", "source": "fusion", "confidence": None}
+
+    # 2/3. no fusion verdict (non-clip path, or fusion errored) -- fall back
+    #      to the individual engines' raw argmax: videomae first, xclip only
+    #      when videomae produced nothing. For a normal clip run fusion_verdict
+    #      is always set, so this block is skipped and a fusion "normal"
+    #      verdict stands (handled by the ran_any fallback below).
+    if not fusion_verdict:
+        if vm_predictions:
+            if vm_top_label and vm_top_label != "normal":
+                return {"type": vm_top_label, "source": "videomae", "confidence": vm_top_score}
+        elif xc_label and str(xc_label).lower() != "normal":
+            return {"type": xc_label, "source": "xclip", "confidence": xc_score}
+
+    # 5. an audible P1 emergency, when the fusion verdict came back "normal"
+    p1 = _yamnet_p1_detection(yamnet_result)
+    if p1:
+        ran_any = True
+        return {
+            "type": f"audio:{p1.get('category') or p1.get('class_name')}",
+            "source": "yamnet",
+            "confidence": p1.get("score"),
+        }
+    if yamnet_result and yamnet_result.get("mode") == "yamnet_clip":
+        ran_any = True
+
+    if ran_any:
+        return {"type": "normal", "source": "fallback", "confidence": vm_top_score}
+    return none_result
 
 
 def _without_binary_media(value):
@@ -1429,15 +1732,78 @@ def npu_worker():
             continue
         kind, data, metadata, has_audio = item
 
-        internvl_result = call_internvl(data, kind=kind)
-        if internvl_result is not None:
-            print(f"[event_handler] internvl result: mode={internvl_result.get('mode')} "
-                  f"text={internvl_result.get('outputs', {}).get('text')}")
+        # One timestamp for this clip, shared by every alerts.severity publish
+        # below and by the events.detected record at the end of the loop. The
+        # dashboard correlates the two topics purely by producer ts within a
+        # ~3s window (no event_id on alerts.severity), and the gap between the
+        # first alert and events.detected -- InternVL + all engines + the
+        # aggregator summary -- routinely runs 5-20s, so a per-call
+        # time.time() drops the alert. Keep both ends on this value.
+        event_ts = time.time()
 
-        result = send_to_npu(data, kind=kind, classes=get_active_yoloe_classes())
+        internvl_result = call_internvl(data, kind=kind)
+        internvl_text = None
+        if internvl_result is not None:
+            internvl_text = (internvl_result.get("outputs") or {}).get("text")
+            print(f"[event_handler] internvl result: mode={internvl_result.get('mode')} "
+                  f"text={internvl_text}")
+
+        # Live-mode InternVL keyword alert. Only in "single" (live webcam)
+        # mode: a single frame never reaches the videomae/xclip/action_fusion
+        # severity path (determine_event_type() returns None for kind !=
+        # "clip"), so InternVL's caption is the only chance to catch a fall,
+        # a visible weapon, or fire/explosion in the live view. classify_
+        # internvl_text() -> "fall" | "fight" | "fire" | None; a hit both
+        # pages an alert now (raise_internvl_alert) and is promoted onto
+        # this item's events.detected event_type below.
+        internvl_event = None
+        internvl_event_alerted = False
+        if get_buffer_mode() == "single":
+            internvl_event, internvl_phrase = classify_internvl_text(internvl_text)
+            if internvl_event:
+                print(f"[event_handler] internvl live match: event_type={internvl_event} "
+                      f"phrase={internvl_phrase!r}")
+                internvl_event_alerted = raise_internvl_alert(
+                    kind, internvl_event, internvl_phrase, internvl_text, event_ts=event_ts,
+                )
+
+        # yoloe runs only when reviewing recorded footage in the construction
+        # domain (buffer mode "scored" + domain "construction") -- never on the
+        # live feed. Skipping it also skips PPE warnings, weapon alerts, the
+        # overlay clip, and the yoloe evidence downstream. See
+        # yoloe_enabled_for_current_state().
+        result = None
+        if yoloe_enabled_for_current_state():
+            result = send_to_npu(data, kind=kind, classes=get_active_yoloe_classes())
+        else:
+            print(f"[event_handler] yoloe skipped ({kind}): buffer_mode={get_buffer_mode()} "
+                  f"domain={get_domain_config().get('domain')!r} (needs scored + {YOLOE_DOMAIN})")
         if result is not None:
             print(f"[event_handler] npu result for {kind}: mode={result.get('mode')} latency_ms={result.get('latency_ms')}")
-            raise_ppe_warning(kind, result)
+            # What yoloe actually saw this frame/clip: "<class>x<count>@<max conf>"
+            # per class, so a weapon/PPE alert (or its absence) can be traced
+            # back to the raw detections. Handles both the single-frame and
+            # clip result shapes via severity's normalizer.
+            _dets = severity._detections_from_yoloe_result(result)
+            if _dets:
+                _by_class = {}
+                for _d in _dets:
+                    _name = str(_d.get("class_name", "?")).strip().lower()
+                    _conf = float(_d.get("confidence", 0.0) or 0.0)
+                    _cnt, _mx = _by_class.get(_name, (0, 0.0))
+                    _by_class[_name] = (_cnt + 1, max(_mx, _conf))
+                _summary = ", ".join(
+                    f"{_n}x{_c}@{_m:.2f}"
+                    for _n, (_c, _m) in sorted(_by_class.items(), key=lambda kv: -kv[1][0])
+                )
+                print(f"[event_handler] yoloe detected ({len(_dets)}): {_summary}")
+            else:
+                print("[event_handler] yoloe detected nothing")
+            # PPE compliance + weapon checks run whenever yoloe ran at all --
+            # which yoloe_enabled_for_current_state() has already limited to
+            # "scored" mode in the construction domain (recorded-footage review).
+            raise_ppe_warning(kind, result, event_ts=event_ts)
+            raise_weapon_alert(kind, result, event_ts=event_ts)
             if result.get("mode") == "yoloe_clip":
                 per_frame_modes = [fr.get("mode") for fr in result.get("frames", [])]
                 overlay_frames = [
@@ -1460,7 +1826,7 @@ def npu_worker():
             print(f"[event_handler] fusion result: mode={fusion_result.get('mode')} "
                   f"detections={[p['label'] for p in _collect_yoloe_pairs(fusion_result)]}")
 
-        videomae_result = xclip_result = yamnet_result = None
+        videomae_result = xclip_result = yamnet_result = whisper_result = None
         fusion_verdict = None
         if kind == "clip":
             videomae_result = send_to_npu(data, kind=kind, url=NPU_VIDEOMAE_URL, engine="videomae", motion_centered=True)
@@ -1496,9 +1862,7 @@ def npu_worker():
                         print(f"[event_handler] whisper result: status={whisper_result.get('status')} "
                               f"transcript={whisper_result.get('transcript')!r}")
 
-                yamnet_alerted = raise_yamnet_alert(kind, yamnet_result, whisper_result)
-
-            raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=yamnet_alerted)
+                yamnet_alerted = raise_yamnet_alert(kind, yamnet_result, whisper_result, event_ts=event_ts)
 
             fusion_verdict = get_fusion().update(videomae_result, xclip_result)
             print(f"[event_handler] action_fusion: predicted={fusion_verdict['predicted_class']} "
@@ -1509,10 +1873,49 @@ def npu_worker():
                 predicted_class=fusion_verdict["predicted_class"], scores=fusion_verdict["scores"],
             )
 
-        event_type = determine_event_type(kind, videomae_result, xclip_result, yamnet_result)
-        if event_type is not None:
-            publish_activity("out", target="events", kind=kind, event_type=event_type)
-            print(f"[event_handler] event_type={event_type}")
+            # Gated on the fusion verdict: when fusion says "normal" the clip
+            # is treated as normal end-to-end -- no severity alert even if
+            # videomae/xclip's raw argmax flagged something (that clip is
+            # still recorded to events.detected, labelled "normal", by
+            # determine_event_type()).
+            raise_severity_alerts(
+                kind, videomae_result, xclip_result,
+                already_alerted=yamnet_alerted, event_ts=event_ts,
+                fusion_verdict=fusion_verdict,
+            )
+
+        event_verdict = determine_event_type(
+            kind, videomae_result, xclip_result, yamnet_result, fusion_verdict
+        )
+        event_type = event_verdict["type"]
+        event_source = event_verdict["source"]
+        event_type_confidence = event_verdict["confidence"]
+
+        # Live ("single") mode: a single frame produces no fusion verdict, so
+        # determine_event_type() returned type=None. When InternVL's caption
+        # matched a phrase group (fall / weapon->fight / fire) and we alerted
+        # on it above, promote that as the event_type so the frame is
+        # recorded to events.detected with its evidence. A real clip verdict
+        # (event_type already set) is never overridden.
+        if event_type is None and internvl_event_alerted:
+            event_type = internvl_event
+            event_source = "internvl"
+            event_type_confidence = None
+
+        # A calm clip (nothing tripped any detector) comes back as the
+        # "fallback"/"normal" verdict -- don't publish an events.detected
+        # record for it, matching the pre-fusion behaviour where
+        # determine_event_type() returned None and the dashboard only saw
+        # noteworthy clips.
+        if event_type is not None and event_source != "fallback":
+            publish_activity(
+                "out", target="events", kind=kind,
+                event_type=event_type, event_source=event_source,
+            )
+            print(
+                f"[event_handler] event_type={event_type} "
+                f"(source={event_source} confidence={event_type_confidence})"
+            )
 
             camera_id = str(metadata.get("camera_id") or "unknown")
             event_id = str(metadata.get("event_id") or "").strip()
@@ -1573,11 +1976,16 @@ def npu_worker():
             summary_result = call_aggregator_summary(raw_model_output)
 
 
-            # Add the event summary to the event payload 
+            # Add the event summary to the event payload
             event_payload = {
-                "ts": time.time(),
+                # Same value the alerts.severity publishes above used -- the
+                # dashboard joins the two topics on this ts (see event_ts note
+                # at the top of npu_worker).
+                "ts": event_ts,
                 "kind": kind,
                 "event_type": event_type,
+                "event_source": event_source,
+                "event_type_confidence": event_type_confidence,
                 "frame_b64": frame_b64,
                 "internvl": {
                     "mode": internvl_result.get("mode"),

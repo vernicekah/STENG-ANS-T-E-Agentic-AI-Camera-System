@@ -22,19 +22,44 @@ VEST_ALIASES = {"vest", "safety vest", "hi-vis vest", "hi vis vest", "high visib
 HELMET_MIN_CONF = 0.35
 VEST_MIN_CONF = 0.35
 
+# yoloe class names (and common synonyms) that count as a visible weapon.
+# Same open-vocab caveat as the PPE aliases: yoloe's classes are whatever
+# prompt text the caller set, so match a small synonym set case-insensitively
+# rather than one exact string.
+WEAPON_ALIASES = {
+    "knife", "gun", "pistol", "handgun", "revolver", "rifle", "shotgun",
+    "firearm", "weapon",
+}
+# YOLOE open-vocab weapon prompts fire on other hand-held objects (phones,
+# tools, bottles) at low confidence -- only count a detection at/above this.
+# Higher than the PPE floors on purpose: a false weapon alert is costlier
+# than a missed helmet. Revisit against ground truth if it over- or
+# under-fires.
+WEAPON_MIN_CONF = 0.40
+# Per-class overrides of WEAPON_MIN_CONF, keyed by the (lowercased) yoloe
+# class name. "knife" runs lower than the firearm floor on purpose: the
+# knife prompt is a weaker detector (small, low-contrast blade) so it needs
+# a lower bar to fire at all, and a false knife alert is judged less costly
+# than a false gun alert. Firearms stay at the 0.40 default.
+WEAPON_MIN_CONF_BY_CLASS = {
+    "knife": 0.30,
+}
+
 # xclip/videomae labels (event_handler's BASELINE_PROMPTS / videomae's
 # labels.json, see determine_event_type() in main.py) worth raising a
-# severity level over -- shoot is also in that vocabulary but isn't checked
-# here per the request that only fight/fall page out. "normal" is the
-# no-event class and never counts as alert-worthy.
-ALERT_LABELS = {"fight", "fall", "fire", "smoke", "arson", "explosion", "roadaccidents"}
+# severity level over. "normal" is the no-event class and never counts as
+# alert-worthy.
+ALERT_LABELS = {"fight", "fall", "fire", "smoke", "arson", "explosion", "roadaccidents", "shoot"}
 
 # videomae's top label alone is enough to raise straight to "alert" -- the
 # most serious incident classes in its 8-class checkpoint.
 VIDEOMAE_ALERT_LABELS = {"fight", "fire", "arson", "explosion", "smoke"}
 # videomae's top label alone only raises to "warning" -- still worth a human
-# look, but not paged as urgently as the classes above.
-VIDEOMAE_WARNING_LABELS = {"roadaccidents", "fall"}
+# look, but not paged as urgently as the classes above. "shoot" sits here
+# (not in VIDEOMAE_ALERT_LABELS) per the request that shooting only warn;
+# it still escalates to "alert" when videomae and xclip agree on it, same
+# as "fall".
+VIDEOMAE_WARNING_LABELS = {"roadaccidents", "fall", "shoot"}
 assert VIDEOMAE_ALERT_LABELS | VIDEOMAE_WARNING_LABELS == ALERT_LABELS
 
 LEVEL_WARNING = "warning"
@@ -182,6 +207,45 @@ def check_ppe(yoloe_result, helmet_aliases=HELMET_ALIASES, vest_aliases=VEST_ALI
     }
 
 
+def check_weapons(yoloe_result, weapon_aliases=WEAPON_ALIASES, weapon_min_conf=WEAPON_MIN_CONF,
+                  weapon_min_conf_by_class=WEAPON_MIN_CONF_BY_CLASS):
+    """Scan a frame/clip's raw yoloe detections for a visible weapon.
+
+    Requires a weapon class ("knife"/"gun" or an alias in `weapon_aliases`)
+    among npu_handler's yoloe classes -- see yoloe.DEFAULT_CLASSES /
+    [yoloe] classes in config.cfg. Without one, yoloe never detects a weapon
+    and this always returns detected=False.
+
+    Returns:
+        {
+            "mode": "weapons",
+            "detected": bool,
+            "weapons": [
+                {"bbox": [x, y, w, h], "class_name": str, "confidence": float},
+                ...
+            ],  # one entry per qualifying detection, across all frames
+        }
+    """
+    detections = _detections_from_yoloe_result(yoloe_result)
+
+    weapons = []
+    for d in detections:
+        name = str(d.get("class_name", "")).strip().lower()
+        min_conf = weapon_min_conf_by_class.get(name, weapon_min_conf)
+        if name in weapon_aliases and d.get("confidence", 0) >= min_conf:
+            weapons.append({
+                "bbox": d.get("bbox"),
+                "class_name": name,
+                "confidence": d.get("confidence"),
+            })
+
+    return {
+        "mode": "weapons",
+        "detected": len(weapons) > 0,
+        "weapons": weapons,
+    }
+
+
 def _xclip_label(xclip_result):
     label = (xclip_result or {}).get("outputs", {}).get("label")
     return str(label).strip().lower() if label else None
@@ -243,6 +307,7 @@ def check_severity(videomae_result, xclip_result, alert_labels=ALERT_LABELS):
 
 MODES = {
     "ppe": check_ppe,
+    "weapons": check_weapons,
 }
 
 

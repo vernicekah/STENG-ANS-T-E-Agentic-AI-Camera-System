@@ -37,10 +37,17 @@ torch.set_num_threads(int(os.environ.get("NPU_HANDLER_THREADS", "4")))
 from c2psa_detect_cpu import C2PSAandDetectCPU
 from dino_npu_glue import postprocess_dino_tokens, preprocess_for_dino_npu
 
+# Defaults below match the stage1_s_vits_td640_personfix deployment (YOLO11-S
+# student + DINOv3 ViT-S/16 teacher run at 640 -> 40x40 grid). Every value is
+# overridden per-deployment by config.cfg's [fusion] section
+# (dino_hidden_size / teacher_imgsz / dino_grid -> FusionEngine(...) kwargs):
+#   stage1_s_vits_td640_personfix : hidden 384, teacher_imgsz 640, grid 40
+#   stage1_l_vitb_personfix       : hidden 768, teacher_imgsz 224, grid 14
+#   stage1_v8_personfix           : hidden 384, teacher_imgsz 224, grid 14
 DINO_HIDDEN_SIZE = 384
-DINO_NUM_PREFIX_TOKENS = 5  # 1 CLS + 4 register tokens, facebook/dinov3-vits16
-DINO_GRID = 14  # teacher_imgsz=224, patch16 -> 224/16
-TEACHER_IMGSZ = 224
+DINO_NUM_PREFIX_TOKENS = 5  # 1 CLS + 4 register tokens, facebook/dinov3-vit{s,b}16
+DINO_GRID = 40  # teacher_imgsz / patch16 (640/16); 14 for the 224 builds
+TEACHER_IMGSZ = 640
 YOLO_IMGSZ = 640
 
 
@@ -65,10 +72,16 @@ class FusionEngine:
         yolo_checkpoint, yolo_weights,
         device: str = "sakura2", target: str = "ip",
         conf: float = 0.25, iou: float = 0.45, classes: list = None,
+        dino_hidden_size: int = DINO_HIDDEN_SIZE,
+        teacher_imgsz: int = TEACHER_IMGSZ,
+        dino_grid: int = DINO_GRID,
     ):
         self.conf = conf
         self.iou = iou
         self.classes = classes
+        self.dino_hidden_size = dino_hidden_size
+        self.teacher_imgsz = teacher_imgsz
+        self.dino_grid = dino_grid
 
         self.glue = None
         self.dino_runner = self.injector_runner = self.stem_runner = self.neck_runner = None
@@ -151,11 +164,11 @@ class FusionEngine:
         }
 
     def _run_pipeline(self, img):
-        pixel_values = preprocess_for_dino_npu(img, TEACHER_IMGSZ)
+        pixel_values = preprocess_for_dino_npu(img, self.teacher_imgsz)
         (last_hidden_state,) = self.dino_runner.run(pixel_values=pixel_values.numpy())
         teacher_grid = postprocess_dino_tokens(
             torch.from_numpy(np.asarray(last_hidden_state).copy()),
-            DINO_NUM_PREFIX_TOKENS, DINO_HIDDEN_SIZE, DINO_GRID, DINO_GRID,
+            DINO_NUM_PREFIX_TOKENS, self.dino_hidden_size, self.dino_grid, self.dino_grid,
         )
         delta_p3, delta_p4, delta_p5 = self.injector_runner.run(teacher_grid=teacher_grid.numpy())
 

@@ -114,8 +114,28 @@ DOMAIN_YOLOE_CLASSES = {
     "road": ["person", "car", "truck", "motorcycle", "bicycle", "bus"],
 }
 DOMAIN_INTERNVL_PROMPTS = {
-    "construction": "Describe any safety hazards, PPE violations, or falls in this construction site image in one sentence.",
-    "road": "Describe what is happening in this roadway image in one sentence, noting any collision or traffic hazard.",
+    "construction": """You are an Objective Surveillance Scene Observer reporting camera footage.
+     
+               Strict Rules:
+               Focus strictly on physical evidence visible in the video frames.
+               Task: Analyse the video frames and describe the primary subject (focus/event/activity),
+               Condition (physical state) and environment (background setting).
+               Output strictly valid XML. Do not include markdown code fences (```), introductory text, or concluding remarks.
+               Strictly keep the output under 150 tokens.
+     
+               Output Schema:
+               <description>Description of the primary subject (focus/event/activity), condition (physical state) and environment (background setting).</description>""",
+    "road": """You are an Objective Surveillance Scene Observer reporting camera footage.
+     
+               Strict Rules:
+               Focus strictly on physical evidence visible in the video frames.
+               Task: Analyse the video frames and describe the primary subject (focus/event/activity),
+               Condition (physical state) and environment (background setting).
+               Output strictly valid XML. Do not include markdown code fences (```), introductory text, or concluding remarks.
+               Strictly keep the output under 150 tokens.
+     
+               Output Schema:
+               <description>Description of the primary subject (focus/event/activity), condition (physical state) and environment (background setting).</description>""",
 }
 DEFAULT_INTERNVL_PROMPT = "Describe what is happening in this image in one sentence."
 
