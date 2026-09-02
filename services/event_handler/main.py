@@ -172,6 +172,9 @@ _management_config = {
     "internvl_prompt": None,
     "internvl_max_tokens": 200,
     "yoloe_items": None,
+    # Additive metadata only for operator-added YOLOE items. Existing
+    # domain/PPE classes have no entry and keep their original behavior.
+    "yoloe_item_settings": None,
     "xclip_actions": None,
 }
 
@@ -204,6 +207,33 @@ def set_management_config(config: dict):
             if not yoloe_items:
                 yoloe_items = None
 
+        raw_yoloe_settings = (config or {}).get("yoloe_item_settings")
+        yoloe_item_settings = None
+        if isinstance(raw_yoloe_settings, list):
+            yoloe_item_settings = []
+            seen = set()
+            for value in raw_yoloe_settings:
+                if not isinstance(value, dict):
+                    continue
+                item = str(value.get("item") or "").strip()
+                category = str(value.get("category") or "").strip().lower()
+                selected_severity = str(value.get("severity") or "").strip().lower()
+                key = item.casefold()
+                if (
+                    item
+                    and category in {"object", "person", "safety", "weapon", "ppe", "vehicle"}
+                    and selected_severity in {"normal", "medium", "critical"}
+                    and key not in seen
+                ):
+                    seen.add(key)
+                    yoloe_item_settings.append({
+                        "item": item,
+                        "category": category,
+                        "severity": selected_severity,
+                    })
+            if not yoloe_item_settings:
+                yoloe_item_settings = None
+
         raw_actions = (config or {}).get("xclip_actions")
         xclip_actions = None
         if isinstance(raw_actions, list):
@@ -217,10 +247,14 @@ def set_management_config(config: dict):
                 key = action.casefold()
                 if action and description and key not in seen:
                     seen.add(key)
-                    xclip_actions.append({
+                    action_config = {
                         "action": action,
                         "description": description,
-                    })
+                    }
+                    selected_severity = str(value.get("severity") or "").strip().lower()
+                    if selected_severity in {"normal", "medium", "critical"}:
+                        action_config["severity"] = selected_severity
+                    xclip_actions.append(action_config)
             if not xclip_actions:
                 xclip_actions = None
 
@@ -229,6 +263,7 @@ def set_management_config(config: dict):
             "internvl_prompt": prompt,
             "internvl_max_tokens": internvl_max_tokens,
             "yoloe_items": yoloe_items,
+            "yoloe_item_settings": yoloe_item_settings,
             "xclip_actions": xclip_actions,
         })
         return True
@@ -242,6 +277,8 @@ def get_management_config() -> dict:
             "internvl_max_tokens": int(_management_config.get("internvl_max_tokens") or 200),
             "yoloe_items": list(_management_config["yoloe_items"])
             if _management_config.get("yoloe_items") else None,
+            "yoloe_item_settings": [dict(item) for item in _management_config["yoloe_item_settings"]]
+            if _management_config.get("yoloe_item_settings") else None,
             "xclip_actions": [dict(item) for item in _management_config["xclip_actions"]]
             if _management_config.get("xclip_actions") else None,
         }
@@ -275,6 +312,37 @@ def get_active_xclip_prompts():
         for item in actions
         if item.get("action") and item.get("description")
     } or None
+
+
+def get_custom_yoloe_settings():
+    """Return only operator-added YOLOE metadata. Built-in/domain items do
+    not have settings entries, which is how the original PPE/domain logic is
+    kept completely separate from this custom severity feature.
+    """
+    return get_management_config().get("yoloe_item_settings") or []
+
+
+def get_custom_xclip_severity():
+    """Map operator-added actions carrying explicit Management Console severity.
+    Built-in actions omit this field and continue through severity.py. Normal
+    is kept as metadata (but does not publish an alert).
+    """
+    return {
+        str(item.get("action") or "").strip().casefold(): str(item.get("severity") or "").strip().lower()
+        for item in (get_management_config().get("xclip_actions") or [])
+        if str(item.get("severity") or "").strip().lower() in {"normal", "medium", "critical"}
+    }
+
+
+def is_custom_xclip_action(label: str | None) -> bool:
+    """True only for actions added through Management Console.
+
+    Built-in actions have no severity field. This lets a newly-added XCLIP
+    class surface as the event type without changing VideoMAE priority for
+    the existing trained action set.
+    """
+    key = str(label or "").strip().casefold()
+    return bool(key and key in get_custom_xclip_severity())
 
 
 def set_status(status: str, **detail):
@@ -978,6 +1046,129 @@ def _severe_alert_allowed(now=None):
         return True
 
 
+_CUSTOM_SEVERITY_LEVEL = {"medium": "warning", "critical": "alert"}
+_CUSTOM_LEVEL_RANK = {None: 0, "warning": 1, "alert": 2}
+
+
+def _iter_yoloe_detections(yoloe_result):
+    """Flatten YOLOE frame/clip result shapes without changing PPE logic."""
+    if not isinstance(yoloe_result, dict):
+        return []
+    if yoloe_result.get("mode") == "yoloe_clip":
+        detections = []
+        for frame in yoloe_result.get("frames") or []:
+            if not isinstance(frame, dict):
+                continue
+            outputs = frame.get("outputs") if isinstance(frame.get("outputs"), dict) else {}
+            detections.extend(outputs.get("detections") or [])
+        return detections
+    outputs = yoloe_result.get("outputs") if isinstance(yoloe_result.get("outputs"), dict) else {}
+    return outputs.get("detections") or []
+
+
+def build_custom_management_severity(yoloe_result, xclip_result):
+    """Evaluate only operator-added YOLOE/X-CLIP entries.
+
+    This is deliberately separate from severity.py and raise_ppe_warning():
+    built-in classes/actions have no explicit Management Console severity, so
+    all three existing domain behaviors (including person + missing helmet /
+    vest PPE checks) continue exactly as before.
+    """
+    yolo_settings = {
+        str(item.get("item") or "").strip().casefold(): item
+        for item in get_custom_yoloe_settings()
+        if item.get("item")
+    }
+
+    yolo_hits_by_label = {}
+    for detection in _iter_yoloe_detections(yoloe_result):
+        if not isinstance(detection, dict):
+            continue
+        label = str(detection.get("class_name") or "").strip()
+        setting = yolo_settings.get(label.casefold())
+        if not label or not setting:
+            continue
+        try:
+            confidence = float(detection.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        previous = yolo_hits_by_label.get(label.casefold())
+        if previous is None or confidence > previous["confidence"]:
+            yolo_hits_by_label[label.casefold()] = {
+                "label": label,
+                "category": setting.get("category"),
+                "severity": setting.get("severity"),
+                "confidence": confidence,
+            }
+
+    custom_xclip = None
+    xclip_severity = get_custom_xclip_severity()
+    if isinstance(xclip_result, dict):
+        outputs = xclip_result.get("outputs") if isinstance(xclip_result.get("outputs"), dict) else {}
+        label = str(outputs.get("label") or "").strip()
+        selected = xclip_severity.get(label.casefold())
+        if label and selected:
+            score = (outputs.get("scores") or {}).get(outputs.get("label"))
+            try:
+                confidence = float(score or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            custom_xclip = {
+                "label": label,
+                "severity": selected,
+                "confidence": confidence,
+            }
+
+    yolo_hits = list(yolo_hits_by_label.values())
+    strongest = None
+    for hit in yolo_hits:
+        level = _CUSTOM_SEVERITY_LEVEL.get(str(hit.get("severity") or "").lower())
+        if _CUSTOM_LEVEL_RANK.get(level, 0) > _CUSTOM_LEVEL_RANK.get(strongest, 0):
+            strongest = level
+    if custom_xclip:
+        level = _CUSTOM_SEVERITY_LEVEL.get(str(custom_xclip.get("severity") or "").lower())
+        if _CUSTOM_LEVEL_RANK.get(level, 0) > _CUSTOM_LEVEL_RANK.get(strongest, 0):
+            strongest = level
+
+    if strongest is None:
+        return None
+    return {
+        "level": strongest,
+        "custom_yoloe": yolo_hits,
+        "custom_xclip": custom_xclip,
+    }
+
+
+def publish_custom_management_severity(kind, event_ts, verdict):
+    """Publish one custom severity signal timestamped to events.detected.
+
+    Using the same producer timestamp gives the dashboard's existing
+    alerts.severity correlation an exact match without altering that logic.
+    """
+    if not verdict:
+        return
+    alert_payload = {
+        "ts": event_ts,
+        "kind": kind,
+        "level": verdict["level"],
+        "source": "management_custom",
+        "custom_yoloe": verdict.get("custom_yoloe") or [],
+        "custom_xclip": verdict.get("custom_xclip"),
+    }
+    print(
+        f"[event_handler] management custom severity {verdict['level']}: "
+        f"yoloe={[item.get('label') for item in alert_payload['custom_yoloe']]} "
+        f"xclip={(alert_payload.get('custom_xclip') or {}).get('label')}"
+    )
+    publish_activity(
+        "out", target="alerts", kind=kind, level=verdict["level"],
+        source="management_custom",
+    )
+    publish_to_kafka(
+        Handler.producer, ALERTS_TOPIC, json.dumps(alert_payload).encode("utf-8")
+    )
+
+
 def raise_severity_alerts(kind, videomae_result, xclip_result, already_alerted=False, event_ts=None, fusion_verdict=None):
     """Run severity.check_severity() over this clip's videomae+xclip results
     and publish anything at warning/alert level to ALERTS_TOPIC immediately
@@ -1445,6 +1636,14 @@ def determine_event_type(kind, videomae_result, xclip_result, yamnet_result, fus
         ran_any = True
     xc_label = xc_outputs.get("label")
     xc_score = xc_outputs.get("scores", {}).get(xc_label) if xc_label else None
+
+    # 0. a Management Console-added X-CLIP action that won this clip's X-CLIP
+    #    scoring. It's outside VideoMAE's closed vocabulary and outside the
+    #    calibrated fusion taxonomy, so neither can represent it -- surface it
+    #    directly, ahead of fusion/videomae. Built-in X-CLIP labels (no
+    #    operator severity) fall through to the normal fusion-first path.
+    if xc_label and is_custom_xclip_action(xc_label):
+        return {"type": xc_label, "source": "xclip", "confidence": xc_score}
 
     # 1. calibrated fusion verdict
     if fusion_verdict:
@@ -1987,6 +2186,12 @@ def npu_worker():
             summary_result = call_aggregator_summary(raw_model_output)
 
 
+            # Custom Management Console severity is additive -- it only fires
+            # for operator-added YOLOE items / X-CLIP actions carrying explicit
+            # Management Console severity metadata; built-in classes are
+            # untouched (they still go through severity.py / raise_ppe_warning).
+            custom_management_verdict = build_custom_management_severity(result, xclip_result)
+
             # Add the event summary to the event payload
             event_payload = {
                 # Same value the alerts.severity publishes above used -- the
@@ -2053,6 +2258,7 @@ def npu_worker():
                 EVENTS_TOPIC,
                 json.dumps(event_payload).encode("utf-8"),
             )
+            publish_custom_management_severity(kind, event_ts, custom_management_verdict)
             print(
                 f"[event_handler] Kafka event ready topic={EVENTS_TOPIC!r} "
                 f"event_id={event_id} camera_id={camera_id}"
@@ -2240,6 +2446,7 @@ def model_config_worker():
                             f"internvl_prompt={active.get('internvl_prompt')!r} "
                             f"internvl_max_tokens={active.get('internvl_max_tokens')} "
                             f"yoloe_items={len(active.get('yoloe_items') or [])} "
+                            f"custom_yoloe_settings={len(active.get('yoloe_item_settings') or [])} "
                             f"xclip_actions={len(active.get('xclip_actions') or [])}"
                         )
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:
