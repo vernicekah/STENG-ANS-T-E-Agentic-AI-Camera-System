@@ -34,7 +34,11 @@ AGENT_DOMAIN_TOPIC = os.environ.get("AGENT_DOMAIN_TOPIC", "agent.domain")
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "192.168.0.109:9092")
 EVENT_HANDLER_FRAMES_URL = os.environ.get("EVENT_HANDLER_FRAMES_URL", "http://event_handler:8082/frames")
 EVENT_HANDLER_CLIPS_URL = os.environ.get("EVENT_HANDLER_CLIPS_URL", "http://event_handler:8082/clips")
-EVENT_HANDLER_TIMEOUT = float(os.environ.get("EVENT_HANDLER_TIMEOUT", 30))
+# event_handler's /frames and /clips buffer the payload and ack right away, so
+# this covers upload + that ack, not the downstream NPU/InternVL/Whisper chain
+# (which _forward_in_background waits on off the request thread anyway). Kept as
+# headroom for a slow link or large clip body.
+EVENT_HANDLER_TIMEOUT = float(os.environ.get("EVENT_HANDLER_TIMEOUT", 60))
 SERVICE_PORT = int(os.environ.get("SERVICE_PORT", "8083"))
 
 # A misconfigured env var (e.g. two services' compose blocks accidentally

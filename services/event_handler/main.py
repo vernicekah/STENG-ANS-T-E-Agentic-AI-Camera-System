@@ -65,6 +65,13 @@ NPU_AGGREGATOR_URL = os.environ.get(
 DEFAULT_INTERNVL_PROMPT = "Describe what is happening in this image in one sentence."
 NPU_REQUEST_TIMEOUT = float(os.environ.get("NPU_REQUEST_TIMEOUT", CONFIG.get("npu", "request_timeout")))
 AGGREGATOR_REQUEST_TIMEOUT = float(os.environ.get("AGGREGATOR_REQUEST_TIMEOUT", NPU_REQUEST_TIMEOUT))
+# Whisper transcription is bounded on the npu_handler side now (WHISPER_MAX_NEW_TOKENS
+# etc.) but a cold or NPU-contended run can still outlast the shared 30s budget --
+# give it its own, longer ceiling. The whole clip pipeline is fire-and-forget
+# (do_POST acks camera immediately, npu_worker runs this on a background thread),
+# so a longer whisper wait costs nothing upstream; it just means the transcript
+# lands instead of being dropped.
+WHISPER_REQUEST_TIMEOUT = float(os.environ.get("WHISPER_REQUEST_TIMEOUT", max(NPU_REQUEST_TIMEOUT, 60.0)))
 CAMERA_OVERLAY_URL = os.environ.get("CAMERA_OVERLAY_URL", CONFIG.get("camera", "overlay_url"))
 CAMERA_UNATTENDED_VERDICT_URL = os.environ.get(
     "CAMERA_UNATTENDED_VERDICT_URL", CONFIG.get("camera", "unattended_verdict_url")
@@ -848,11 +855,13 @@ def call_internvl(data, kind="frame"):
         return None
 
 
-def _post_waveform_to_npu(url, waveform_bytes, engine):
+def _post_waveform_to_npu(url, waveform_bytes, engine, timeout=None):
     """Shared POST for npu_handler's raw-waveform routes (/infer/yamnet,
     /infer/whisper) -- both take {"audio_b64": ...} and return a JSON dict,
     unlike the image/frame routes send_to_npu handles.
     """
+    if timeout is None:
+        timeout = NPU_REQUEST_TIMEOUT
     try:
         body = {"audio_b64": base64.b64encode(waveform_bytes).decode("ascii")}
         payload = json.dumps(body).encode("utf-8")
@@ -863,7 +872,7 @@ def _post_waveform_to_npu(url, waveform_bytes, engine):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=NPU_REQUEST_TIMEOUT) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             result = json.loads(response.read())
             publish_activity(
                 "in", source="npu_handler", engine=engine, kind="clip",
@@ -903,7 +912,9 @@ def send_audio_to_whisper(waveform_bytes):
     matching yamnet result came back call_whisper=True, so silent/no-speech
     clips never pay for a Whisper call.
     """
-    return _post_waveform_to_npu(NPU_WHISPER_URL, waveform_bytes, "whisper")
+    return _post_waveform_to_npu(
+        NPU_WHISPER_URL, waveform_bytes, "whisper", timeout=WHISPER_REQUEST_TIMEOUT
+    )
 
 
 def send_overlay_clip_to_camera(frames_b64, timeout=10):

@@ -82,14 +82,14 @@ RTSP_RESTART_DELAY_SEC = float(
     os.environ.get("RTSP_RESTART_DELAY_SEC", "2")
 )
 
-# ai_agent forwards /frames and /clips to event_handler with a 30s timeout
-# (EVENT_HANDLER_TIMEOUT there) while its own NPU/InternVL inference chain
-# runs. These must stay above that ceiling, or camera gives up and closes the
-# socket before ai_agent can write its response back -- which just shows up
-# here as a spurious BrokenPipeError on the ai_agent side, not an actual
-# failure of either service.
-FRAME_SUBMIT_TIMEOUT_SEC = float(os.environ.get("FRAME_SUBMIT_TIMEOUT_SEC", "35"))
-CLIP_SUBMIT_TIMEOUT_SEC = float(os.environ.get("CLIP_SUBMIT_TIMEOUT_SEC", "35"))
+# Both ai_agent and event_handler now ack these POSTs immediately (202/200)
+# and run the NPU/InternVL/Whisper inference chain on a background thread, so
+# this timeout only covers payload upload + that fast ack, never inference.
+# Kept generous purely as headroom for a slow local network or a large clip
+# base64 body; a longer downstream pipeline (e.g. a bounded-but-cold Whisper
+# run) no longer pushes against it.
+FRAME_SUBMIT_TIMEOUT_SEC = float(os.environ.get("FRAME_SUBMIT_TIMEOUT_SEC", "60"))
+CLIP_SUBMIT_TIMEOUT_SEC = float(os.environ.get("CLIP_SUBMIT_TIMEOUT_SEC", "60"))
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}

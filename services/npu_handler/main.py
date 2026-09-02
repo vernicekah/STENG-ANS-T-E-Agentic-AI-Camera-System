@@ -181,6 +181,15 @@ WHISPER_FLAGS = os.environ.get("WHISPER_FLAGS", "multi=False")
 WHISPER_CONFIG_PATH = os.environ.get("WHISPER_CONFIG_PATH", str(BASE_DIR / "config" / "live_config.yaml"))
 WHISPER_WARMUP = os.environ.get("WHISPER_WARMUP", "true").lower() != "false"
 WHISPER_WARMUP_DURATION_S = float(os.environ.get("WHISPER_WARMUP_DURATION_S", "1.0"))
+# Bounds on the one-shot clip transcription (transcribe_clip_audio). Without a
+# max_new_tokens cap whisper-base can fall into a repetition loop on non-speech
+# audio and generate the full ~448 tokens of "you you you..." -- slow enough on
+# the NPU to blow event_handler's per-call timeout. no_repeat_ngram_size kills
+# the loop outright; the waveform clamp caps worst-case decode length for a clip
+# whose muxed audio window came out longer than expected.
+WHISPER_MAX_NEW_TOKENS = int(os.environ.get("WHISPER_MAX_NEW_TOKENS", "128"))
+WHISPER_NO_REPEAT_NGRAM_SIZE = int(os.environ.get("WHISPER_NO_REPEAT_NGRAM_SIZE", "3"))
+WHISPER_MAX_CLIP_S = float(os.environ.get("WHISPER_MAX_CLIP_S", "12.0"))
 
 DISTILBERT_MODEL_PATH = os.environ.get("DISTILBERT_MODEL_PATH", str(BASE_DIR / "models" / "distilbert-finetuned"))
 DISTILBERT_MAX_LENGTH = int(os.environ.get("DISTILBERT_MAX_LENGTH", "128"))
@@ -1357,7 +1366,7 @@ class WhisperEngine(LiveAudioBackend):
         self.npu_release_delay_s = npu_release_delay_s
 
         self.pipeline = None
-        self.generate_kwargs: dict[str, str] = {}
+        self.generate_kwargs: dict[str, object] = {}
         self.audio_settings: AudioSettings | None = None
 
         self.pre_roll_s = 2.0
@@ -1433,6 +1442,15 @@ class WhisperEngine(LiveAudioBackend):
                 "task": "transcribe",
             }
 
+        # Applied regardless of the multi flag -- these bound decode time so a
+        # runaway repetition loop on noisy audio can't exceed event_handler's
+        # per-call timeout. Tunable via WHISPER_MAX_NEW_TOKENS /
+        # WHISPER_NO_REPEAT_NGRAM_SIZE (0 disables either).
+        if WHISPER_MAX_NEW_TOKENS > 0:
+            self.generate_kwargs["max_new_tokens"] = WHISPER_MAX_NEW_TOKENS
+        if WHISPER_NO_REPEAT_NGRAM_SIZE > 0:
+            self.generate_kwargs["no_repeat_ngram_size"] = WHISPER_NO_REPEAT_NGRAM_SIZE
+
         if warmup and warmup_duration_s > 0:
             try:
                 self._transcribe(
@@ -1493,6 +1511,18 @@ class WhisperEngine(LiveAudioBackend):
         """
         if not self.is_loaded:
             return {"status": "error", "mode": "whisper_clip", "message": "Whisper model not loaded"}
+
+        # Cap the buffer length so one clip can't drive an arbitrarily long
+        # decode (e.g. if its muxed audio window came out longer than the clip).
+        sample_rate = self.audio_settings.sample_rate if self.audio_settings else 16000
+        if WHISPER_MAX_CLIP_S > 0:
+            max_samples = int(WHISPER_MAX_CLIP_S * sample_rate)
+            if waveform.size > max_samples:
+                print(
+                    f"[npu_handler] whisper clip {waveform.size / sample_rate:.1f}s "
+                    f"trimmed to {WHISPER_MAX_CLIP_S:.1f}s"
+                )
+                waveform = waveform[:max_samples]
 
         level = audio_level(waveform)
         if level < self.minimum_audio_level:
