@@ -25,7 +25,7 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 # kernels. Left uncapped that's 3x oversubscription on every core -- three
 # frameworks all fighting for all cores at once -- which is what pegs the
 # host at 300%+ CPU even under light load. Must be set before torch is
-# imported anywhere below (xclip_engine.py, fusion_engine.py) since it reads
+# imported anywhere below (xclip_engine.py) since it reads
 # these at import time.
 NPU_HANDLER_THREADS = int(os.environ.get("NPU_HANDLER_THREADS", "4"))
 for _env_var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -57,7 +57,6 @@ from mera_models.utils import flags_to_dict, get_target, get_device_target, set_
 from yoloe import YOLOEEngine
 from xclip_engine import XClipEngine
 from videomae_engine import VideoMAECpuEngine
-from fusion_engine import FusionEngine
 from aggregator import AggregatorEngine
 from config_loader import CONFIG
 
@@ -139,35 +138,6 @@ XCLIP_DEVICE = os.environ.get("XCLIP_DEVICE", _xclip_cfg.get("device"))
 # label -> prompt; falls back to xclip_engine.DEFAULT_PROMPTS if the section is absent/empty
 XCLIP_PROMPTS = dict(CONFIG["xclip.prompts"]) if CONFIG.has_section("xclip.prompts") and CONFIG["xclip.prompts"] else None
 
-_fusion_cfg = CONFIG["fusion"]
-FUSION_DINO_DIR = os.environ.get("FUSION_DINO_DIR", _resolve(_fusion_cfg.get("dino_dir")))
-FUSION_INJECTOR_DIR = os.environ.get("FUSION_INJECTOR_DIR", _resolve(_fusion_cfg.get("injector_dir")))
-FUSION_STEM_DIR = os.environ.get("FUSION_STEM_DIR", _resolve(_fusion_cfg.get("stem_dir")))
-FUSION_NECK_DIR = os.environ.get("FUSION_NECK_DIR", _resolve(_fusion_cfg.get("neck_dir")))
-FUSION_YOLO_CHECKPOINT = os.environ.get("FUSION_YOLO_CHECKPOINT", _resolve(_fusion_cfg.get("yolo_checkpoint")))
-FUSION_YOLO_WEIGHTS = os.environ.get("FUSION_YOLO_WEIGHTS", _resolve(_fusion_cfg.get("yolo_weights")))
-FUSION_TARGET = os.environ.get("FUSION_TARGET", _fusion_cfg.get("target"))
-FUSION_DEVICE = os.environ.get("FUSION_DEVICE", _fusion_cfg.get("device"))
-FUSION_CONF = float(os.environ.get("FUSION_CONF", _fusion_cfg.get("conf")))
-FUSION_IOU = float(os.environ.get("FUSION_IOU", _fusion_cfg.get("iou")))
-FUSION_CLASSES = os.environ.get("FUSION_CLASSES", _fusion_cfg.get("classes", fallback=""))
-FUSION_DINO_HIDDEN_SIZE = int(os.environ.get("FUSION_DINO_HIDDEN_SIZE", _fusion_cfg.get("dino_hidden_size", fallback="384")))
-# DINOv3 teacher input size and patch grid -- 640/40 for stage1_s_vits_td640,
-# 224/14 for the earlier l_vitb / v8 builds. Keep the two consistent
-# (grid == teacher_imgsz // 16).
-FUSION_TEACHER_IMGSZ = int(os.environ.get("FUSION_TEACHER_IMGSZ", _fusion_cfg.get("teacher_imgsz", fallback="640")))
-FUSION_DINO_GRID = int(os.environ.get("FUSION_DINO_GRID", _fusion_cfg.get("dino_grid", fallback="40")))
-# The fusion engine is constructed eagerly with every other engine below, and
-# past deployments (stage1_l_vitb_personfix) have hung indefinitely mid-load
-# (DINOv3 CPU-fallback / yolo_stem stall) -- which blocks the whole process
-# from ever reaching main()/serve_forever(), taking every other route down
-# with it. The stage1_s_vits_td640_personfix deployment now wired in has not
-# been run on hardware yet either, so this stays off by default; flip
-# FUSION_ENABLED=1 (env or [fusion] enabled) to try it.
-FUSION_ENABLED = os.environ.get(
-    "FUSION_ENABLED", _fusion_cfg.get("enabled", fallback="false")
-).strip().lower() in {"1", "true", "yes", "on"}
-
 YAMNET_MODEL_PATH = os.environ.get("YAMNET_MODEL_PATH", str(BASE_DIR / "models" / "yamnet"))
 YAMNET_CLASS_MAP_PATH = os.environ.get("YAMNET_CLASS_MAP_PATH", str(BASE_DIR / "models" / "yamnet_class_map.csv"))
 YAMNET_LOOKUP_PATH = os.environ.get("YAMNET_LOOKUP_PATH", str(BASE_DIR / "config" / "audio_lookup.yaml"))
@@ -211,6 +181,31 @@ AGGREGATOR_FLAGS = os.environ.get(
 
 _state_lock = threading.Lock()
 _state = {"status": "starting", "last_update": None, "detail": {}}
+
+# --- Post-Whisper cooldown ------------------------------------------------
+# Whisper holds the NPU for the length of a clip transcription and the
+# hardware needs a beat to settle afterwards. Any other inference call that
+# lands within WHISPER_COOLDOWN_S of a Whisper clip finishing is held (the
+# request thread just sleeps -- ThreadingHTTPServer gives each its own) until
+# the cooldown elapses.
+WHISPER_COOLDOWN_S = float(os.environ.get("WHISPER_COOLDOWN_S", "2.0"))
+_whisper_cooldown_lock = threading.Lock()
+_whisper_cooldown_until = 0.0
+
+
+def mark_whisper_done() -> None:
+    """Open a WHISPER_COOLDOWN_S window that _await_whisper_cooldown() blocks on."""
+    global _whisper_cooldown_until
+    with _whisper_cooldown_lock:
+        _whisper_cooldown_until = time.time() + WHISPER_COOLDOWN_S
+
+
+def await_whisper_cooldown() -> None:
+    """Block until the post-Whisper cooldown window (if any) has elapsed."""
+    with _whisper_cooldown_lock:
+        wait_s = _whisper_cooldown_until - time.time()
+    if wait_s > 0:
+        time.sleep(wait_s)
 
 
 def set_status(status: str, **detail):
@@ -1225,6 +1220,8 @@ class YamnetEngine(LiveAudioBackend):
                 break
             time.sleep(0.1)
         self.whisper_engine.stop()
+        # Hold off any NPU call that lands right after this transcription.
+        mark_whisper_done()
 
     def _build_result(
         self,
@@ -1732,22 +1729,6 @@ engines: dict[str, InferenceBackend] = {
     "/infer/xclip": _build_engine(
         "/infer/xclip", lambda: XClipEngine(XCLIP_MODEL_ID, device=XCLIP_DEVICE, prompts=XCLIP_PROMPTS)
     ),
-    "/infer/fusion": _build_engine(
-        "/infer/fusion",
-        lambda: FusionEngine(
-            FUSION_DINO_DIR, FUSION_INJECTOR_DIR, FUSION_STEM_DIR, FUSION_NECK_DIR,
-            FUSION_YOLO_CHECKPOINT, FUSION_YOLO_WEIGHTS,
-            device=FUSION_DEVICE, target=FUSION_TARGET, conf=FUSION_CONF, iou=FUSION_IOU,
-            classes=FUSION_CLASSES.split(",") if FUSION_CLASSES else None,
-            dino_hidden_size=FUSION_DINO_HIDDEN_SIZE,
-            teacher_imgsz=FUSION_TEACHER_IMGSZ,
-            dino_grid=FUSION_DINO_GRID,
-        ),
-    )
-    if FUSION_ENABLED
-    else FailedEngine(
-        RuntimeError("fusion engine disabled (FUSION_ENABLED not set) -- see comment in main.py")
-    ),
 }
 
 # Continuous background engines, keyed by path like `engines` but polled with
@@ -2045,6 +2026,9 @@ class Handler(BaseHTTPRequestHandler):
             set_status("degraded", reason=str(exc))
             response = {"status": "error", "message": str(exc)}
             status_code = 400
+        finally:
+            # Hold off any NPU call that lands right after this transcription.
+            mark_whisper_done()
 
         body = json.dumps(response).encode("utf-8")
         self.send_response(status_code)
@@ -2183,12 +2167,16 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_yoloe_upload()
             return
 
-        if self.path == "/infer/aggregator":
-            self._handle_aggregator_summary()
-            return
-
         if self.path == "/infer/whisper":
             self._handle_whisper_clip()
+            return
+
+        # Every other NPU call waits out the post-Whisper cooldown so it
+        # doesn't collide with the NPU still settling from a transcription.
+        await_whisper_cooldown()
+
+        if self.path == "/infer/aggregator":
+            self._handle_aggregator_summary()
             return
 
         if self.path == "/infer/yamnet":
@@ -2259,12 +2247,6 @@ class Handler(BaseHTTPRequestHandler):
                     extra_kwargs["model_flags"] = payload["model_flags"]
                 if "query_image_b64" in payload:
                     extra_kwargs["query_image_bgr"] = self._decode_image(payload["query_image_b64"])
-            if isinstance(engine, FusionEngine):
-                if "conf" in payload:
-                    extra_kwargs["conf"] = float(payload["conf"])
-                if "iou" in payload:
-                    extra_kwargs["iou"] = float(payload["iou"])
-
             start = time.time()
             if "frames_b64" in payload:
                 frames = [self._decode_image(b64) for b64 in payload["frames_b64"]]
@@ -2315,7 +2297,7 @@ def main():
     print(
         f"[npu_handler] listening on :{SERVICE_PORT} "
         "(POST /infer/dino, POST /infer/internvl, POST /infer/videomae, POST /infer/yoloe, "
-        "POST /infer/xclip, POST /infer/fusion, POST /infer/yamnet, POST /infer/aggregator, POST /models/yoloe, "
+        "POST /infer/xclip, POST /infer/yamnet, POST /infer/aggregator, POST /models/yoloe, "
         "GET /audio/yamnet, GET /audio/whisper)"
     )
     server.serve_forever()

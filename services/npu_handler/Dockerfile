@@ -27,10 +27,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV PATH="/mera-env/bin:${PATH}"
 
 WORKDIR /app
-COPY main.py yoloe.py xclip_engine.py videomae_engine.py fusion_engine.py \
-     dino_npu_glue.py c2psa_detect_cpu.py config_loader.py config.cfg \
+COPY main.py yoloe.py xclip_engine.py videomae_engine.py \
+     config_loader.py config.cfg \
      live_audio.py yamnet_utils.py whisper_utils.py distilbert_utils.py ./
-COPY kd/ ./kd/
 COPY config/ ./config/
 
 EXPOSE 8084
